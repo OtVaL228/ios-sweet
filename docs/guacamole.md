@@ -32,7 +32,7 @@ as coming from a device tree (DT) or Linux.
 | Rootless jailbreak: Procursus, SSH, Sileo, ElleKit tweaks | works: apt and Sileo install packages, tweaks load in SpringBoard and apps (see Jailbreak) |
 | Bluetooth audio (A2DP) | works: AAC to headphones, volume (userland/audio SweetCodec "Codec" + "Hawking", btd at 3.2 Mbaud; see Bluetooth) |
 | Speaker audio | works: iOS -> SweetCodec ring -> adspd -> ADSP ASM/ADM/AFE -> TFA9874, started at boot (com.sweet.adspd; see Audio) |
-| CPU frequency | not started (0156 sweetcpufreq=2 pins the A76s at their top row) |
+| CPU frequency | governor + touch boost (0171, sweetcpufreq=4): idle 564-580 mA vs 648-721 with sweetcpufreq=2 |
 | Idle power | interrupt storm fixed (0170 + idle backoff in btd/adspd/wland): ~2.1k timer pops/s, A55s 4-9% busy idle (were 37.7k, 19-37%); see Power |
 
 ## Workflow
@@ -524,9 +524,14 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   kernel threads with the return addresses where they sleep).
 - After (2026-11-28, on the charger): 2.1k pops/s (half are 0170's early idle pops), 556 IPIs/s, ~1.1k timer
   callouts/s (wland 287, adspd 258, btd 221, touch 205), A55s 9/9/5/4% busy, 54-57 C.
-- Next: a CPU frequency governor (sweetcpufreq=2 holds the A76s at 2419/2841 MHz, the A55s sit at 1632), GPU
-  clock by load (0147 holds 585 MHz), the panel really off when locked (0079 draws black), the idle current
-  measured off the charger.
+- 0171, CPU governor (sweetcpufreq=4): every 20 ms (sweetgovms) a domain's load is its busiest CPU; next clock
+  1.25 x current x load, the lowest OSM row at or above it; a CPU at 90 % (sweetgovup) takes the top row; down
+  after 3 periods (sweetgovdown). Without more, swipes were slower (backboardd 148 % CPU over all eight cores,
+  none near 90 %, the A76s averaged 1607/1053 MHz): a touch report puts all domains on their top row until
+  200 ms (sweetgovboost) after the last. Idle, screen on, off the charger, same kernel and daemons: 564-580 mA
+  at 3.67 V (A55 avg 560-725 MHz, A76 731, A76+ 825) vs 648-721 mA at 3.64 V with sweetcpufreq=2.
+- Next: GPU clock by load (0147 holds 585 MHz, GX always on), the panel really off when locked (0079 draws
+  black), brightness.
 
 ## Files app
 

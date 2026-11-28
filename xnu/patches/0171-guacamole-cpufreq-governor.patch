@@ -1,0 +1,195 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index f0236c4c6..9195709af 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -10,7 +10,7 @@
+  * (DCVS_PERF_STATE_DESIRED). Thermal limits stay with the hardware (LMh), as under Linux.
+  *
+  * Boot-arg sweetcpufreq: 1 (default) reads and logs the tables and the requested rows; 2 asks the A76 domains for
+- * their top row; 3 the A55 domain as well; 0 leaves the block alone.
++ * their top row; 3 the A55 domain as well; 4 runs the governor below (0171) on all three; 0 leaves the block alone.
+  *
+  * 0168: what the power goes to. One line of figures (sysctl kern.sweetpower, and every N s in the log with boot-arg
+  * sweetpower=N, "SWEET POWER:"): the battery's voltage and current (PM8150B FG, as SweetBattery reads it), each
+@@ -101,6 +101,7 @@ struct sweet_power_snap {
+ 	uint64_t irqs[SWEET_CPUS];
+ 	uint32_t by_intid[1024];
+ 	uint32_t pop_why[9];
++	uint64_t gov_sum[3], gov_n;     /* 0171 */
+ };
+ 
+ /* A 16-bit FG value and its shadow copy, read until they agree (SweetBattery::readShadow) */
+@@ -121,6 +122,120 @@ fg_read16(unsigned address, unsigned copy, uint16_t *value)
+ 	return false;
+ }
+ 
++/*
++ * 0171: a CPU frequency governor (sweetcpufreq=4), as Linux's schedutil in spirit: every sweetgovms (20) ms, a
++ * domain's load is the busiest of its CPUs over the period (idle time from the scheduler, at the clock it ran);
++ * the next clock is 1.25 x the current one x that load, the lowest row of the OSM table at or above it; a CPU at
++ * sweetgovup (90) % or more takes the top row at once. Down only after sweetgovdown (3) periods in a row that
++ * asked for less. 0156's sweetcpufreq=2 held the A76s at 2419/2841 MHz and left the A55s at 1632 with the
++ * A55s 4-9 % busy idle (2026-11-28). LMh still limits from above in hardware.
++ * Input boost: a finger on the screen (sweet_touch.c's reports) puts every domain on its top row until
++ * sweetgovboost (200) ms after the last report. Without it (gov1, 2026-11-28) swipes felt slower: backboardd at
++ * 148 % CPU spread over all eight cores, none near 90 %, the A76s averaged 1607 and 1053 MHz.
++ */
++static uint32_t gov_ms = 20, gov_up = 90, gov_down = 3, gov_boost_ms = 200;
++static uint64_t gov_boost_until;                /* mach time */
++static int gov_chan;
++static bool gov_running;
++
++void sweet_cpufreq_boost(void);
++void
++sweet_cpufreq_boost(void)
++{
++	if (!gov_running || gov_boost_ms == 0) {
++		return;
++	}
++	uint64_t now = mach_absolute_time(), add;
++	nanoseconds_to_absolutetime((uint64_t)gov_boost_ms * NSEC_PER_MSEC, &add);
++	bool was = now < gov_boost_until;
++	gov_boost_until = now + add;
++	if (!was) {
++		wakeup(&gov_chan);              /* the top rows now, not at the next period */
++	}
++}
++static uint32_t gov_row[OSM_DOMAINS];
++static uint64_t gov_sum[OSM_DOMAINS], gov_n;    /* kHz summed per period, periods: the census's averages */
++
++static void
++gov_set(unsigned d, uint32_t row)
++{
++	gov_row[d] = row;
++	osm_wr(osm_base[d], OSM_PERF_STATE, row);
++}
++
++static void
++sweet_gov_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t last_idle[SWEET_CPUS], last_at = mach_absolute_time();
++	uint32_t low[OSM_DOMAINS] = { 0 };
++	for (int c = 0; c < SWEET_CPUS; c++) {
++		last_idle[c] = sweet_cpu_idle_mach(c);
++	}
++	int ticks = (int)((gov_ms * (uint32_t)hz + 999) / 1000);
++	for (;;) {
++		(void)tsleep(&gov_chan, PZERO, "sweetgov", ticks > 0 ? ticks : 1);
++		uint64_t now = mach_absolute_time(), span = now - last_at;
++		bool boost = now < gov_boost_until;
++		uint32_t busy[SWEET_CPUS];
++		for (int c = 0; c < SWEET_CPUS; c++) {
++			uint64_t idle = sweet_cpu_idle_mach(c), di = idle > last_idle[c] ? idle - last_idle[c] : 0;
++			busy[c] = span == 0 || di >= span ? 0u : (uint32_t)(((span - di) * 100) / span);
++			last_idle[c] = idle;
++		}
++		last_at = now;
++		for (unsigned d = 0; d < OSM_DOMAINS; d++) {
++			uint32_t rows = osm_rows[d], cur = gov_row[d], load = 0;
++			if (osm_base[d] == 0 || rows < 2) {
++				continue;
++			}
++			for (unsigned c = sweet_osm[d].first_cpu; c <= sweet_osm[d].last_cpu && c < SWEET_CPUS; c++) {
++				load = busy[c] > load ? busy[c] : load;
++			}
++			uint32_t want = rows - 1;
++			if (!boost && load < gov_up) {
++				uint64_t target = ((uint64_t)osm_khz[d][cur] * load * 125) / 10000;
++				for (want = 0; want < rows - 1 && osm_khz[d][want] < target; want++) {
++				}
++			}
++			if (want > cur) {
++				gov_set(d, want);
++				low[d] = 0;
++			} else if (want < cur && ++low[d] >= gov_down) {
++				gov_set(d, want);
++				low[d] = 0;
++			} else if (want >= cur) {
++				low[d] = 0;
++			}
++			gov_sum[d] += osm_khz[d][gov_row[d]];
++		}
++		gov_n++;
++	}
++}
++
++static void
++sweet_gov_start(void)
++{
++	(void)PE_parse_boot_argn("sweetgovms", &gov_ms, sizeof(gov_ms));
++	(void)PE_parse_boot_argn("sweetgovup", &gov_up, sizeof(gov_up));
++	(void)PE_parse_boot_argn("sweetgovdown", &gov_down, sizeof(gov_down));
++	(void)PE_parse_boot_argn("sweetgovboost", &gov_boost_ms, sizeof(gov_boost_ms));
++	if (gov_ms == 0) {
++		gov_ms = 20;
++	}
++	for (unsigned d = 0; d < OSM_DOMAINS; d++) {
++		if (osm_base[d] != 0 && osm_rows[d] > 1) {
++			gov_set(d, 0);
++		}
++	}
++	thread_t thread;
++	if (kernel_thread_start(sweet_gov_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		gov_running = true;
++		printf("SWEET CPUFREQ: governor every %u ms, up at %u %%, down after %u periods, touch boost %u ms\n",
++		    gov_ms, gov_up, gov_down, gov_boost_ms);
++	}
++}
++
+ /* One line of figures; snap holds the previous line's CPU times (at == 0: none yet) */
+ static int
+ sweet_power_line(char *out, size_t size, struct sweet_power_snap *snap)
+@@ -152,6 +267,14 @@ sweet_power_line(char *out, size_t size, struct sweet_power_snap *snap)
+ 		PUT(" %s %u/%u", d == 0 ? "A55" : d == 1 ? "A76" : "A76+", row < osm_rows[d] ? osm_khz[d][row] / 1000 : 0,
+ 		    lim / 1000);
+ 	}
++	if (gov_n != snap->gov_n) {
++		PUT(" | gov avg MHz");
++		for (unsigned d = 0; d < OSM_DOMAINS; d++) {
++			PUT(" %llu", (gov_sum[d] - snap->gov_sum[d]) / (gov_n - snap->gov_n) / 1000);
++			snap->gov_sum[d] = gov_sum[d];
++		}
++		snap->gov_n = gov_n;
++	}
+ 
+ 	uint64_t now = mach_absolute_time(), idle[SWEET_CPUS], irqs[SWEET_CPUS];
+ 	for (int c = 0; c < SWEET_CPUS; c++) {
+@@ -372,7 +495,7 @@ sweet_cpufreq_init(void)
+ 		uint32_t cur = osm_rd(b, OSM_PERF_STATE);
+ 		printf("SWEET CPUFREQ: %s: %u rows (MHz)%s; requested row %u (%u MHz)\n", sweet_osm[d].name, rows, line, cur,
+ 		    cur < rows ? khz[cur] / 1000 : 0);
+-		if (rows > 1 && ((mode >= 2 && sweet_osm[d].big) || mode >= 3)) {
++		if (rows > 1 && ((mode == 2 && sweet_osm[d].big) || mode == 3)) {
+ 			osm_wr(b, OSM_PERF_STATE, rows - 1);
+ 			printf("SWEET CPUFREQ: %s: asked row %u (%u MHz), reads back %u\n", sweet_osm[d].name, rows - 1,
+ 			    khz[rows - 1] / 1000, osm_rd(b, OSM_PERF_STATE));
+@@ -380,6 +503,9 @@ sweet_cpufreq_init(void)
+ 		osm_rows[d] = rows;
+ 		osm_base[d] = b;
+ 	}
++	if (mode == 4) {
++		sweet_gov_start();
++	}
+ 	sweet_power_init();
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 391594a32..9cf1db57f 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -358,9 +358,14 @@ touch_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
+ 	return touch_msg(addr, NULL, 0, buf, len, false);
+ }
+ 
++extern void sweet_cpufreq_boost(void);         /* 0171: bsd/dev/sweet_cpufreq.c */
++
+ static void
+ touch_report(uint32_t mask, const int *x, const int *y)
+ {
++	if (mask) {
++		sweet_cpufreq_boost();
++	}
+ 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+ 		if (mask & bit) {
