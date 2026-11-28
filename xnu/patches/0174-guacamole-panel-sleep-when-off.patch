@@ -1,0 +1,67 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 75d0a6bca..5f7001b59 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -67,8 +67,41 @@ static struct {
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <sys/proc.h>
+ 
++/*
++ * 0174: display off/on (RequestPowerChange, 0079) also puts the panel to sleep and wakes it, through 0173's DCS
++ * (bsd/dev/sweet_dsi.c: 0x28 + 0x10 / 0x11 + 0x29, 130 ms with its waits): from a thread call, not the caller's
++ * external method; the last request wins. 2026-11-29 by hand: ~470 mA with the panel asleep against 584-662 mA
++ * showing 0079's black. Boot-arg sweetfbpanel=0 keeps the panel on (black), as before; it needs sweetdsi=2.
++ */
++extern "C" int sweet_dsi_panel(int on);
++static thread_call_t sweet_fb_panel_call;
++static int sweet_fb_panel = -1;
++
++static void
++sweet_fb_panel_fn(thread_call_param_t, thread_call_param_t on)
++{
++	(void)sweet_dsi_panel(on != NULL);
++}
++
++static void
++sweet_fb_panel_power(bool on)
++{
++	if (sweet_fb_panel < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("sweetfbpanel", &v, sizeof(v));
++		sweet_fb_panel = v ? 1 : 0;
++		if (sweet_fb_panel) {
++			sweet_fb_panel_call = thread_call_allocate(sweet_fb_panel_fn, NULL);
++		}
++	}
++	if (sweet_fb_panel && sweet_fb_panel_call != NULL) {
++		thread_call_enter1(sweet_fb_panel_call, on ? (thread_call_param_t)1 : NULL);
++	}
++}
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -1279,15 +1312,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		break;
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+-			bool off = args->scalarInput[0] == 0;
++			bool off = args->scalarInput[0] == 0, changed = false;
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				changed = true;
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			if (changed) {
++				sweet_fb_panel_power(!off);
++			}
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:

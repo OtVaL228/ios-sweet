@@ -33,6 +33,7 @@ as coming from a device tree (DT) or Linux.
 | Bluetooth audio (A2DP) | works: AAC to headphones, volume (userland/audio SweetCodec "Codec" + "Hawking", btd at 3.2 Mbaud; see Bluetooth) |
 | Speaker audio | works: iOS -> SweetCodec ring -> adspd -> ADSP ASM/ADM/AFE -> TFA9874, started at boot (com.sweet.adspd; see Audio) |
 | CPU frequency | governor + touch boost (0171, sweetcpufreq=4): idle 564-580 mA vs 648-721 with sweetcpufreq=2 |
+| Display power | panel sleeps when iOS turns the display off (0173/0174, sweetdsi=2): locked ~370 mA (was ~590); brightness by sysctl only |
 | Idle power | interrupt storm fixed (0170 + idle backoff in btd/adspd/wland): ~2.1k timer pops/s, A55s 4-9% busy idle (were 37.7k, 19-37%); see Power |
 
 ## Workflow
@@ -538,6 +539,16 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   and video lagged (GPU 99-100 % at level 5, memory-bound): 0147's vote stays.
 - What is left idle (~550 mA, ~2 W, screen on) is mostly the panel: nothing sets its brightness (the boot's),
   and locked it only shows black (0079) with the panel, DSI and MDSS running.
+- 0173, the panel's DSI (bsd/dev/sweet_dsi.c, sweetdsi=1 reads, 2 sends): DSI0 0x0ae94000 in command mode
+  (ctrl 0x1f5), command DMA from memory in HS, software trigger; MDSS's SID 0x800 goes to SMMU CB2 with
+  SCTLR.M clear, so the DMA reads physical addresses: packets (Linux dsi_cmd_dma_add layout) from the last page
+  of the splash region (DMA_BASE is 32 bits). sysctl kern.sweetdsi (state), kern.sweetdsi_bright (DCS 0x51,
+  0..1023; the boot leaves it near the DT default 0xc8), kern.sweetdsi_power (0x28+0x10 / 0x11+0x29). Home
+  screen: ~715 mA at 1023, ~595 at 16; panel asleep ~470 against ~620 on.
+- 0174: display off from iOS (RequestPowerChange 0) also sleeps the panel, on wakes it, from a thread call
+  (sweetfbpanel=0 keeps 0079's black only). Locked: 341-413 mA (was ~590). Brightness from iOS is not wired:
+  CoreBrightness (CBDisplayContaineriOS) looks for an AppleARMBacklight service with "backlight-control"
+  (IODisplayParameters / IOMFBBrightnessLevel), none exists here.
 
 ## Files app
 

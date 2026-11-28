@@ -1,0 +1,352 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index cdec51920..1a50a313b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
++bsd/dev/sweet_dsi.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_pmem.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index bc713c781..e9727164d 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_cpufreq_init(void);
++extern void sweet_dsi_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_gpu_probe(void);
+ extern void sweet_mailbox_probe(void);
+@@ -663,6 +664,7 @@ sweet_ufs_init(void)
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_cpufreq_init();                   /* 0156 */
++	sweet_dsi_init();                       /* 0173 */
+ 	sweet_usb_probe();
+ 	sweet_gpu_probe();	/* GUACAMOLE: boot-arg sweetgpu=N */
+ 	sweet_mailbox_probe();	/* GUACAMOLE: boot-arg sweetmailbox=1 */
+diff --git a/bsd/dev/sweet_dsi.c b/bsd/dev/sweet_dsi.c
+new file mode 100644
+index 000000000..c7f31ceb9
+--- /dev/null
++++ b/bsd/dev/sweet_dsi.c
+@@ -0,0 +1,314 @@
++/*
++ * SWEET (guacamole, SM8150): the panel's DSI link, for brightness and a real display off (0173).
++ *
++ * The display runs on what ABL left: MDSS scanning the splash buffer 0x9c000000 into the Samsung DSC command-mode
++ * panel ("samsung dsc cmd mode oneplus dsi panel", live DT) on DSI0 0x0ae94000. Nothing here ever talked to the
++ * panel: its brightness is the boot's, and 0079's display off only draws black. The DT gives the panel's
++ * commands: brightness DCS 0x51 with 10 bits (bl_ctrl_dcs, max 0x3ff, default 0xc8), off = 0x28 then 0x10
++ * (120 ms), on = 0x11 then 0x29.
++ *
++ * 2026-11-29, stage 1: DSI0 in command mode (ctrl 0x1f5), its command DMA from memory in HS (cmd_dma_ctrl
++ * 0x10000000), software trigger (trig_ctrl 4), ABL's last packet 8 bytes at 0xffd09000; DSI1 off. MDSS's stream
++ * (SMR3) goes to context bank 2 with SCTLR.M clear: no translation, the DMA reads physical addresses.
++ *
++ * Stage 2 (sweetdsi=2) sends DCS commands as Linux's dsi_cmd_dma_add() lays them out (header bytes 1, 2, 0, then
++ * 0x80 last | 0x40 long, the payload, 0xff to 4 bytes) and msm_dsi_host_cmd_xfer_commit() starts them
++ * (DMA_BASE, DMA_LEN, TRIG_DMA), from the last page of the splash region (below 4 GiB, as DMA_BASE is 32 bits;
++ * XNU's own memory is above), and waits for INTR_CTRL CMD_DMA_DONE. sysctl kern.sweetdsi_bright (0..1023) and
++ * kern.sweetdsi_power (0 off: 0x28, 0x10; 1 on: 0x11, 0x29) for testing.
++ *
++ * Stage 1 (boot-arg sweetdsi=1) only reads: DSI0/DSI1 control state, the MDP pingpongs' autorefresh, and what
++ * the apps SMMU does with MDSS's stream (SID 0x800, mask 0x420, live DT): the DSI's command DMA reads its packets
++ * through it. sysctl kern.sweetdsi has the result. Registers: Linux drivers/gpu/drm/msm/registers/display/dsi.xml
++ * (DSI 6G: io_offset 4, so CTRL at +0x4), dpu_hw_pingpong.c (PP_AUTOREFRESH_CONFIG +0x30), the pingpong offsets
++ * from the live DT (qcom,sde-pp-off), ARM SMMUv2 for the SMMU.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <pexpert/pexpert.h>
++#include <machine/machine_routines.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void IOSleep(unsigned int milliseconds);
++void sweet_dsi_init(void);
++
++#define DSI0_PA         0x0ae94000ull
++#define DSI1_PA         0x0ae96000ull
++#define DSI_SIZE        0x400u
++#define DSI_R(x)        ((x) + 4u)              /* DSI 6G io_offset */
++#define MDSS_PA         0x0ae00000ull
++#define MDSS_SIZE       0x84208u
++#define SMMU_PA         0x15000000ull
++#define SMMU_SIZE       0x100000u
++#define DSI_PKT_PA      (0x9c000000ull + 0x2400000ull - 0x1000ull)  /* the splash region's last page */
++
++static vm_offset_t dsi0, dsi_pkt;
++static lck_mtx_t *dsi_lock;
++static int dsi_bright = -1, dsi_power = 1;
++
++static char dsi_dump[3072];
++static int dsi_at;
++
++/* single base-only ldr: some of these blocks may be trapped by the hypervisor (as the GPU SMMU's) */
++static inline uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v;
++	volatile uint32_t *p = (volatile uint32_t *)(base + off);
++	__asm__ volatile ("ldr %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
++	return v;
++}
++
++#define DUMP(...) do { \
++	if (dsi_at < (int)sizeof(dsi_dump)) { \
++	        dsi_at += snprintf(dsi_dump + dsi_at, sizeof(dsi_dump) - (size_t)dsi_at, __VA_ARGS__); \
++	} \
++} while (0)
++
++static void
++dsi_dump_ctrl(const char *name, uint64_t pa)
++{
++	vm_offset_t b = ml_io_map(pa, DSI_SIZE);
++	if (b == 0) {
++		return;
++	}
++	/* 6G_HW_VERSION is at +0 (no offset); the rest after io_offset */
++	DUMP("%s: ver %#x ctrl %#x status0 %#x cmd_dma_ctrl %#x cmd_cfg0 %#x cmd_cfg1 %#x dma_base %#x dma_len %#x "
++	    "trig_ctrl %#x intr_ctrl %#x err_mask0 %#x clk_ctrl %#x lane_status %#x\n", name, rd(b, 0),
++	    rd(b, DSI_R(0x00)), rd(b, DSI_R(0x04)), rd(b, DSI_R(0x38)), rd(b, DSI_R(0x3c)), rd(b, DSI_R(0x40)),
++	    rd(b, DSI_R(0x44)), rd(b, DSI_R(0x48)), rd(b, DSI_R(0x80)), rd(b, DSI_R(0x10c)), rd(b, DSI_R(0x108)),
++	    rd(b, DSI_R(0x118)), rd(b, DSI_R(0xa4)));
++}
++
++static void
++dsi_dump_mdss(void)
++{
++	static const uint32_t pp[] = { 0x71000, 0x71800, 0x72000, 0x72800, 0x73000, 0x73800 };
++	vm_offset_t b = ml_io_map(MDSS_PA, MDSS_SIZE);
++	if (b == 0) {
++		return;
++	}
++	DUMP("mdss: hw %#x mdp hw %#x\n", rd(b, 0x0), rd(b, 0x1000));
++	for (unsigned i = 0; i < sizeof(pp) / sizeof(pp[0]); i++) {
++		/* TEAR_CHECK_EN +0x0, SYNC_CONFIG_VSYNC +0x4, AUTOREFRESH_CONFIG +0x30, INT_COUNT_VAL +0x24 */
++		DUMP("pp%u: te_en %#x sync_cfg %#x autorefresh %#x int_count %#x\n", i, rd(b, pp[i] + 0x0),
++		    rd(b, pp[i] + 0x4), rd(b, pp[i] + 0x30), rd(b, pp[i] + 0x24));
++	}
++}
++
++static void
++dsi_dump_smmu(void)
++{
++	vm_offset_t b = ml_io_map(SMMU_PA, SMMU_SIZE);
++	if (b == 0) {
++		return;
++	}
++	uint32_t idr0 = rd(b, 0x20), idr1 = rd(b, 0x24), cr0 = rd(b, 0x0);
++	unsigned nsmr = idr0 & 0xffu, pgsz = (idr1 & (1u << 31)) ? 0x10000u : 0x1000u;
++	unsigned numpage = 1u << (((idr1 >> 28) & 7u) + 1);
++	DUMP("smmu: cr0 %#x idr0 %#x idr1 %#x smrs %u page %#x numpage %u\n", cr0, idr0, idr1, nsmr, pgsz, numpage);
++	for (unsigned i = 0; i < nsmr && i < 128; i++) {
++		uint32_t smr = rd(b, 0x800 + 4 * i);
++		if (!(smr & (1u << 31))) {
++			continue;
++		}
++		uint32_t id = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
++		if (((id ^ 0x800u) & ~(mask | 0x420u)) != 0) {
++			continue;
++		}
++		uint32_t s2cr = rd(b, 0xc00 + 4 * i), type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
++		DUMP("smmu: smr%u id %#x mask %#x s2cr %#x (%s, cb %u)", i, id, mask, s2cr,
++		    type == 0 ? "translate" : type == 1 ? "bypass" : "fault", cb);
++		if (type == 0 && (uint64_t)pgsz * (numpage + cb + 1) <= SMMU_SIZE) {
++			vm_offset_t c = b + (vm_offset_t)pgsz * (numpage + cb);
++			DUMP(" cbar %#x sctlr %#x ttbr0 %#x:%#x tcr %#x", rd(b, pgsz + 4 * cb), rd(c, 0x0), rd(c, 0x24),
++			    rd(c, 0x20), rd(c, 0x30));
++		}
++		DUMP("\n");
++	}
++}
++
++static inline void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	volatile uint32_t *p = (volatile uint32_t *)(base + off);
++	__asm__ volatile ("str %w0, [%1]" : : "r"(v), "r"(p) : "memory");
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* One DCS write: type 0x05 (no parameter), 0x15 (one) or 0x39 (long); 0 when the DMA reported done */
++static int
++dsi_send(uint8_t type, const uint8_t *data, unsigned len)
++{
++	uint8_t pkt[16];
++	unsigned n;
++	if (dsi0 == 0 || dsi_pkt == 0 || len == 0 || len > 8) {
++		return ENXIO;
++	}
++	if (type == 0x39) {
++		pkt[0] = (uint8_t)len;
++		pkt[1] = 0;
++		pkt[2] = type;
++		pkt[3] = 0x80 | 0x40;
++		memcpy(pkt + 4, data, len);
++		n = 4 + len;
++	} else {
++		pkt[0] = data[0];
++		pkt[1] = len > 1 ? data[1] : 0;
++		pkt[2] = type;
++		pkt[3] = 0x80;
++		n = 4;
++	}
++	while (n & 3) {
++		pkt[n++] = 0xff;
++	}
++	for (unsigned i = 0; i < 100 && (rd(dsi0, DSI_R(0x04)) & 2u); i++) {     /* STATUS0.CMD_MODE_DMA_BUSY */
++		delay(100);
++	}
++	for (unsigned i = 0; i < n; i += 4) {
++		uint32_t w = (uint32_t)pkt[i] | ((uint32_t)pkt[i + 1] << 8) | ((uint32_t)pkt[i + 2] << 16) |
++		    ((uint32_t)pkt[i + 3] << 24);
++		wr(dsi_pkt, i, w);
++	}
++	uint32_t isr = rd(dsi0, DSI_R(0x10c));
++	wr(dsi0, DSI_R(0x10c), (isr & 0x02220202u) | 1u);         /* keep the masks, clear an old DMA_DONE */
++	wr(dsi0, DSI_R(0x44), (uint32_t)DSI_PKT_PA);              /* DMA_BASE */
++	wr(dsi0, DSI_R(0x48), n);                                 /* DMA_LEN */
++	wr(dsi0, DSI_R(0x8c), 1);                                 /* TRIG_DMA */
++	for (unsigned i = 0; i < 1000; i++) {                     /* 100 ms */
++		isr = rd(dsi0, DSI_R(0x10c));
++		if (isr & 1u) {
++			wr(dsi0, DSI_R(0x10c), (isr & 0x02220202u) | 1u);
++			return 0;
++		}
++		delay(100);
++	}
++	printf("SWEET DSI: DCS %#x %#x: no DMA done (status0 %#x intr %#x)\n", type, data[0], rd(dsi0, DSI_R(0x04)),
++	    isr);
++	return ETIMEDOUT;
++}
++
++/* Brightness 0..1023 (DCS 0x51, 10 bits big-endian, as the DT's bl_ctrl_dcs) */
++int sweet_dsi_brightness(int level);
++int
++sweet_dsi_brightness(int level)
++{
++	if (dsi_lock == NULL) {
++		return ENXIO;
++	}
++	if (level < 0) {
++		level = 0;
++	} else if (level > 0x3ff) {
++		level = 0x3ff;
++	}
++	const uint8_t c[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };
++	lck_mtx_lock(dsi_lock);
++	int e = dsi_send(0x39, c, 3);
++	if (e == 0) {
++		dsi_bright = level;
++	}
++	lck_mtx_unlock(dsi_lock);
++	return e;
++}
++
++/* The panel off (0x28 display off, 10 ms, 0x10 sleep in, 120 ms: the DT's off command) or on (0x11, 120 ms, 0x29) */
++int sweet_dsi_panel(int on);
++int
++sweet_dsi_panel(int on)
++{
++	const uint8_t off1 = 0x28, off2 = 0x10, on1 = 0x11, on2 = 0x29;
++	if (dsi_lock == NULL) {
++		return ENXIO;
++	}
++	lck_mtx_lock(dsi_lock);
++	int e;
++	if (on) {
++		e = dsi_send(0x05, &on1, 1);
++		IOSleep(120);
++		e = e ? e : dsi_send(0x05, &on2, 1);
++	} else {
++		e = dsi_send(0x05, &off1, 1);
++		IOSleep(10);
++		e = e ? e : dsi_send(0x05, &off2, 1);
++		IOSleep(120);
++	}
++	if (e == 0) {
++		dsi_power = on ? 1 : 0;
++	}
++	lck_mtx_unlock(dsi_lock);
++	printf("SWEET DSI: panel %s: %d\n", on ? "on" : "off", e);
++	return e;
++}
++
++static int
++sysctl_sweetdsi_bright SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = dsi_bright, changed = 0;
++	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (e == 0 && changed) {
++		e = sweet_dsi_brightness(v);
++	}
++	return e;
++}
++
++static int
++sysctl_sweetdsi_power SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = dsi_power, changed = 0;
++	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (e == 0 && changed) {
++		e = sweet_dsi_panel(v != 0);
++	}
++	return e;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetdsi_bright, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi_bright,
++    "I", "SWEET panel brightness 0..1023, -1 unknown (0173)");
++SYSCTL_PROC(_kern, OID_AUTO, sweetdsi_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi_power,
++    "I", "SWEET panel on/off (0173)");
++
++static int
++sysctl_sweetdsi SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	return SYSCTL_OUT(req, dsi_dump, (size_t)dsi_at + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetdsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi, "A",
++    "SWEET display link state (0173)");
++
++void
++sweet_dsi_init(void)
++{
++	uint32_t mode = 0;
++	(void)PE_parse_boot_argn("sweetdsi", &mode, sizeof(mode));
++	if (mode == 0) {
++		return;
++	}
++	printf("SWEET DSI: stage 1: reading DSI, MDSS pingpongs, apps SMMU\n");
++	dsi_dump_ctrl("dsi0", DSI0_PA);
++	dsi_dump_ctrl("dsi1", DSI1_PA);
++	dsi_dump_mdss();
++	dsi_dump_smmu();
++	for (char *line = dsi_dump; *line;) {
++		char *end = strchr(line, '\n');
++		int len = end ? (int)(end - line) : (int)strlen(line);
++		for (int at = 0; at < len; at += 200) {
++			printf("SWEET DSI: %s%.*s\n", at ? "+ " : "", len - at > 200 ? 200 : len - at, line + at);
++		}
++		line += len + (end ? 1 : 0);
++	}
++	if (mode >= 2) {
++		dsi_lock = lck_mtx_alloc_init(lck_grp_alloc_init("sweet_dsi", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++		dsi0 = ml_io_map(DSI0_PA, DSI_SIZE);
++		dsi_pkt = ml_io_map(DSI_PKT_PA, 0x1000);
++		printf("SWEET DSI: stage 2: DCS through the command DMA from %#llx\n", DSI_PKT_PA);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
