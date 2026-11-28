@@ -316,15 +316,28 @@ static int rx_one(void)
 	return 1;
 }
 
+/*
+ * Idle backoff: 1 ms looks while a message came in the last edge_fast_ms (ADSPD_FAST_MS, default 2), else
+ * edge_idle_ms (ADSPD_IDLE_MS, default 5). Looking every 1 ms for good was ~770 wakeups/s of an idle phone (xnu
+ * 0169's census). The PCM stream always runs (silence too): a write-done every 21.3 ms, so a 20 ms window kept
+ * it fast; the ring holds 16 periods, its replies can wait a few ms.
+ */
+unsigned edge_idle_ms = 5, edge_fast_ms = 2;
+static uint64_t last_rx;
+
 int edge_poll(unsigned ms)
 {
 	uint64_t end = now_ms() + ms;
 	int n = 0;
 	do {
+		int got = 0;
 		while (rx_one())
-			n++;
+			got++;
+		if (got)
+			last_rx = edge_ms();
+		n += got;
 		if (ms)
-			delay_ms(1);
+			delay_ms(ms >= edge_idle_ms && edge_ms() - last_rx >= edge_fast_ms ? edge_idle_ms : 1);
 	} while (now_ms() < end);
 	return n;
 }

@@ -24,6 +24,8 @@ extern int edge_verbose;
 uint64_t edge_ms(void);			/* since the first call */
 int edge_init(unsigned host, unsigned ipc_bit, struct edge_chan *chans, unsigned n);
 int edge_poll(unsigned ms);		/* handle what arrived, for ms (0 = once) */
+extern unsigned edge_idle_ms;		/* poll interval once nothing came for edge_fast_ms */
+extern unsigned edge_fast_ms;
 int edge_ready(const struct edge_chan *c);	/* both ends open and acked */
 int edge_send(struct edge_chan *c, const void *data, uint32_t len);
 /* hand the edge to a new process: save the state of a running edge; adopt it (no FIFO reset, no handshake) */

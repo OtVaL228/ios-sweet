@@ -1,0 +1,21 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 2545cf9f9..ad339eba2 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -98,6 +98,16 @@ SweetCPU::start(IOService *provider)
+ 	info.l2_cache_size = cpu->l2_cache_size;
+ 	info.l3_cache_id = cpu->l3_cache_id;
+ 	info.l3_cache_size = cpu->l3_cache_size;
++	/*
++	 * 0170: XNU takes cpu_idle_latency from this, and with none ml_delay_should_spin() says "early boot" forever:
++	 * every delay()/IODelay() blocks on a timer instead of spinning. 2026-11-28 (0169's census): the touch
++	 * thread's I2C waits 4.1k timers/s, backboardd's GPU fence waits (delay(20)) 30k/s, 37k timer pops/s in all,
++	 * two A55s busy in "idle". Delays shorter than this spin now, and a CPU going idle with a timer due sooner
++	 * than this waits for it awake. Boot-arg sweetidlelat (us, default 50; 0: as before).
++	 */
++	uint32_t idle_us = 50;
++	PE_parse_boot_argn("sweetidlelat", &idle_us, sizeof(idle_us));
++	info.powergate_latency = idle_us * 1000u;
+ 	perfmon_interrupt_handler_func pmi_handler = NULL;
+ 	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
+ 	if (result != KERN_SUCCESS) {

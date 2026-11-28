@@ -24,6 +24,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -892,7 +893,10 @@ static int serve(const char *name)
 	int random_set = 0;
 	unsigned long up_cmds = 0, up_bytes = 0, down_pkts = 0, logs = 0, vsc = 0;
 	uint64_t next_stat = now_us() + 60000000ull;
+	unsigned idle_loops = 0;
+	int idle_ms = getenv("BTD_IDLE_MS") ? atoi(getenv("BTD_IDLE_MS")) : 4;
 	for (;;) {
+		unsigned long down_before = down_pkts;
 		ssize_t r = read(m, up + up_n, sizeof(up) - up_n);
 		if (r > 0) {
 			up_n += (unsigned)r;
@@ -1014,8 +1018,23 @@ static int serve(const char *name)
 			       "log packets dropped\n", up_cmds, vsc, up_bytes, down_pkts, logs);
 			next_stat = now_us() + 60000000ull;
 		}
-		if (r <= 0)
-			usleep(300);
+		/*
+		 * Idle: 300 us looks for ~20 ms after the last packet either way, then poll() on the host socket for up to
+		 * idle_ms (host data wakes it at once; the controller's data waits in its own buffer behind RFR, which the
+		 * GENI raises at rx_depth - 2). Polling every 300 us for good was 2.5k wakeups/s (0169's census).
+		 */
+		if (r > 0 || down_pkts != down_before)
+			idle_loops = 0;
+		else if (idle_loops < 64)
+			idle_loops++;
+		if (r <= 0) {
+			if (idle_loops < 64) {
+				usleep(300);
+			} else {
+				struct pollfd p = { .fd = m, .events = POLLIN };
+				(void)poll(&p, 1, idle_ms);
+			}
+		}
 	}
 }
 

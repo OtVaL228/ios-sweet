@@ -223,17 +223,35 @@ static int rx_one(void)
 	return 1;
 }
 
+/*
+ * Idle backoff: 1 ms looks while anything moved in the last link_fast_ms (WLAND_FAST_MS, default 5: GLINK here,
+ * CE rings and en0 frames through link_activity()), else link_idle_ms (WLAND_IDLE_MS, default 3). Looking every
+ * 1 ms for good was ~660 wakeups/s of an idle phone (xnu 0169's census); a 20 ms window still ~450 on its
+ * background traffic. Nothing is lost meanwhile: the rings and the FIFO hold what comes.
+ */
+unsigned link_idle_ms = 3, link_fast_ms = 5;
+static uint64_t last_activity;
+
+void link_activity(void)
+{
+	last_activity = link_ms();
+}
+
 int link_poll(unsigned ms)
 {
 	uint64_t end = now_ms() + ms;
 	int n = 0;
 	do {
+		int got = 0;
 		while (rx_one())
-			n++;
+			got++;
+		if (got)
+			link_activity();
+		n += got;
 		if (link_idle)
 			link_idle();
 		if (ms)
-			delay_ms(1);
+			delay_ms(ms >= link_idle_ms && link_ms() - last_activity >= link_fast_ms ? link_idle_ms : 1);
 	} while (now_ms() < end);
 	return n;
 }

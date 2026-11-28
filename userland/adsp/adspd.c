@@ -1979,6 +1979,10 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	pm_init();
+	if (getenv("ADSPD_IDLE_MS") && atoi(getenv("ADSPD_IDLE_MS")) > 0)
+		edge_idle_ms = (unsigned)atoi(getenv("ADSPD_IDLE_MS"));
+	if (getenv("ADSPD_FAST_MS"))
+		edge_fast_ms = (unsigned)atoi(getenv("ADSPD_FAST_MS"));
 	if (!strcmp(argv[1], "smp2p")) {
 		smem_init();
 		smp2p_show();

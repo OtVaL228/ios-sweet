@@ -1,0 +1,430 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 3acd19505..f0236c4c6 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -35,6 +35,7 @@ extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern uint64_t sweet_cpu_idle_mach(int cpu);           /* osfmk/kern/sched_prim.c */
+ extern uint64_t sweet_cpu_irqs(int cpu);
+ extern uint32_t sweet_irq_counts[1024];                 /* osfmk/arm64/sleh.c */
++extern uint32_t sweet_pop_why[9];                       /* osfmk/arm/arm_timer.c, 0169 */
+ extern int sweet_kernel_top(char *out, size_t size);
+ extern int sweet_timer_top(char *out, size_t size);    /* osfmk/kern/timer_call.c */
+ void sweet_cpufreq_init(void);
+@@ -99,6 +100,7 @@ struct sweet_power_snap {
+ 	uint64_t idle[SWEET_CPUS];
+ 	uint64_t irqs[SWEET_CPUS];
+ 	uint32_t by_intid[1024];
++	uint32_t pop_why[9];
+ };
+ 
+ /* A 16-bit FG value and its shadow copy, read until they agree (SweetBattery::readShadow) */
+@@ -187,6 +189,13 @@ sweet_power_line(char *out, size_t size, struct sweet_power_snap *snap)
+ 		for (int k = 0; k < 6 && top_n[k] != 0 && ns != 0; k++) {
+ 			PUT(" %u:%llu", top_id[k], ((uint64_t)top_n[k] * NSEC_PER_SEC) / ns);
+ 		}
++		/* 0169: timer pops by cause, and the deadlines set */
++		uint64_t why[9];
++		for (int w = 0; w < 9; w++) {
++			why[w] = ns ? ((uint64_t)(os_atomic_load(&sweet_pop_why[w], relaxed) - snap->pop_why[w]) * NSEC_PER_SEC) / ns : 0;
++		}
++		PUT(" | pops/s %llu: idle %llu queue %llu run %llu none %llu; set %llu, <1ms %llu, run %llu, idle %llu", why[0],
++		    why[1], why[2], why[3], why[4], why[5], why[6], why[7], why[8]);
+ 	}
+ 	snap->at = now;
+ 	memcpy(snap->idle, idle, sizeof(idle));
+@@ -194,6 +203,9 @@ sweet_power_line(char *out, size_t size, struct sweet_power_snap *snap)
+ 	for (uint32_t i = 0; i < 1024; i++) {
+ 		snap->by_intid[i] = os_atomic_load(&sweet_irq_counts[i], relaxed);
+ 	}
++	for (int w = 0; w < 9; w++) {
++		snap->pop_why[w] = os_atomic_load(&sweet_pop_why[w], relaxed);
++	}
+ 
+ 	PUT(" | C");
+ 	for (unsigned t = 0; t < TSENS_BLOCKS; t++) {
+diff --git a/osfmk/arm/arm_timer.c b/osfmk/arm/arm_timer.c
+index 72f720927..3fe532b26 100644
+--- a/osfmk/arm/arm_timer.c
++++ b/osfmk/arm/arm_timer.c
+@@ -63,6 +63,18 @@
+  *
+  * XXX a better implementation would use a set of generic callouts and iterate over them
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0169: why the timer pops and what it is set for, for the census (bsd/dev/sweet_cpufreq.c): pops; pops that ran
++ * the idle timer, expired the timer queue, expired a running timer (quantum), did none of these; setPop() calls,
++ * those less than 1 ms away, those for a running timer, those for the idle timer.
++ */
++uint32_t sweet_pop_why[9];
++#define SWEET_POP_COUNT(i)      os_atomic_inc(&sweet_pop_why[i], relaxed)
++#else
++#define SWEET_POP_COUNT(i)      do { } while (0)
++#endif
++
+ void
+ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ {
+@@ -74,9 +86,13 @@ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ 	cpu_data_ptr = getCpuDatap();
+ 	mytimer = &cpu_data_ptr->rtclock_timer; /* Point to the event timer */
+ 	abstime = mach_absolute_time(); /* Get the time now */
++	bool sweet_did = false;
++	SWEET_POP_COUNT(0);
+ 
+ 	/* is it time for an idle timer event? */
+ 	if ((cpu_data_ptr->idle_timer_deadline > 0) && (cpu_data_ptr->idle_timer_deadline <= abstime)) {
++		SWEET_POP_COUNT(1);
++		sweet_did = true;
+ 		cpu_data_ptr->idle_timer_deadline = 0x0ULL;
+ 		new_idle_timeout_ticks = 0x0ULL;
+ 
+@@ -95,6 +111,8 @@ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ 	/* has a pending clock timer expired? */
+ 	if (mytimer->deadline <= abstime) {     /* Have we expired the
+ 		                                 * deadline? */
++		SWEET_POP_COUNT(2);
++		sweet_did = true;
+ 		mytimer->has_expired = TRUE;    /* Remember that we popped */
+ 		mytimer->deadline = EndOfAllTime;       /* Set timer request to
+ 		                                         * the end of all time
+@@ -106,7 +124,14 @@ timer_intr(__unused int inuser, __unused uint64_t iaddr)
+ 	}
+ 
+ 	processor = PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr);
+-	(void)running_timers_expire(processor, abstime);
++	if (running_timers_expire(processor, abstime)) {
++		SWEET_POP_COUNT(3);
++		sweet_did = true;
++	}
++	if (!sweet_did) {
++		SWEET_POP_COUNT(4);
++	}
++	(void)sweet_did;
+ 	/*
+ 	 * No need to update abstime.
+ 	 */
+@@ -177,6 +202,16 @@ timer_resync_deadlines(void)
+ 	    || ((deadline > 0) && (cpu_data_ptr->rtcPop != deadline))) {
+ 		int             decr;
+ 
++		SWEET_POP_COUNT(5);
++		if (deadline != EndOfAllTime && deadline < mach_absolute_time() + 19200) {
++			SWEET_POP_COUNT(6);
++		}
++		if (deadline == run_deadline) {
++			SWEET_POP_COUNT(7);
++		} else if (deadline == cpu_data_ptr->idle_timer_deadline) {
++			SWEET_POP_COUNT(8);
++		}
++
+ 		decr = setPop(deadline);
+ 
+ 		KDBG_RELEASE(DECR_SET_DEADLINE | DBG_FUNC_NONE, decr, 2);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 7ff606303..e9f4e9984 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1850,6 +1850,7 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
+ #if defined(SWEET)
+ /* 0168: interrupts taken by INTID, for bsd/dev/sweet_cpufreq.c's census */
+ uint32_t sweet_irq_counts[1024];
++static int sweet_vtimer_fix = -1;       /* 0169 */
+ #endif
+ 
+ void
+@@ -1874,11 +1875,35 @@ sleh_irq(arm_saved_state_t *state)
+ 	}
+ 	os_atomic_inc(&sweet_irq_counts[intid & 1023], relaxed);
+ 	if (intid == sweet_vtimer_intid) {
++		/*
++		 * 0169: the virtual timer is a level interrupt. rtclock_intr() reprograms it (CNTV_TVAL_EL0), and without
++		 * a context synchronization the GIC can still see the old level at the EOI and take the interrupt again:
++		 * an empty pop, which reprograms and EOIs the same way. 2026-11-28: 13.6k timer pops/s against 1.8k
++		 * expired timer callouts. So an isb before the EOI, and a pop whose timer condition is not met
++		 * (CNTV_CTL_EL0.ISTATUS clear) only EOIs. Empty pops are counted as INTID 1022 in the census.
++		 * Boot-arg sweetvtimer=0: as before.
++		 */
++		if (sweet_vtimer_fix < 0) {
++			int on = 1;
++			(void)PE_parse_boot_argn("sweetvtimer", &on, sizeof(on));
++			sweet_vtimer_fix = on ? 1 : 0;
++		}
++		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & CNTV_CTL_EL0_ISTATUS) == 0) {
++			os_atomic_inc(&sweet_irq_counts[1022], relaxed);
++			if (sweet_vtimer_fix) {
++				__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++				__builtin_arm_isb(ISB_SY);
++				return;
++			}
++		}
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+ 		rtclock_intr(TRUE);
+ 		INTERRUPT_MASKED_DEBUG_END();
++		if (sweet_vtimer_fix) {
++			__builtin_arm_isb(ISB_SY);
++		}
+ 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
+index 9035df85d..ca6812385 100644
+--- a/osfmk/kern/timer_call.c
++++ b/osfmk/kern/timer_call.c
+@@ -902,28 +902,65 @@ static uint32_t timer_queue_expire_lock_skips;
+  * timer (a sleep with a deadline: usleep, IOSleep, assert_wait_deadline) by thread. Counted from the callout loop,
+  * any CPU, without locks: a slot is claimed by compare-and-swap of its key.
+  */
+-#define SWEET_TC_SLOTS          128
++#define SWEET_TC_SLOTS          4096            /* 0169: was 128, full of every thread that ever slept */
+ #define SWEET_TC_THREAD         (1ull << 63)
+-static struct {
++#define SWEET_TC_FUNC           0xffffffffu     /* pid of a callout function's slot */
++struct sweet_tc_slot {
+ 	uint64_t key;
+ 	uint32_t pid;
+ 	uint32_t count;
+-} sweet_tc[SWEET_TC_SLOTS];
++	uint64_t pc[5];         /* a kernel thread's: where it sleeps (return addresses, unslid) */
++};
++static struct sweet_tc_slot sweet_tc[SWEET_TC_SLOTS];
++/*
++ * 0169: the timer at the head of the queue when timer_queue_expire() expired nothing and gave back a deadline
++ * less than 100 us away (the pops that do nothing), and counts per call: calls, calls that expired nothing, scans
++ * paused at the time limit, lock skips, deadlines given back already past, and less than 100 us away.
++ */
++static struct sweet_tc_slot sweet_tq_head[SWEET_TC_SLOTS];
++static uint32_t sweet_tq[6];
++static int64_t sweet_tq_last_soft, sweet_tq_last_hard;
++static uint32_t sweet_tq_last_flags;
+ 
++/* A blocked thread's return addresses: frame-pointer walk from its saved switch state, inside its kernel stack */
+ static void
+-sweet_tc_note(timer_call_func_t func, timer_call_param_t p0)
++sweet_tc_backtrace(thread_t thread, uint64_t *pc, int n)
++{
++	vm_offset_t lo = thread->kernel_stack, hi = lo + kernel_stack_size;
++	if (lo == 0 || thread->machine.kstackptr < lo || thread->machine.kstackptr >= hi) {
++		return;
++	}
++	struct arm_kernel_saved_state *ss = (struct arm_kernel_saved_state *)thread->machine.kstackptr;
++	uint64_t fp = ss->fp;
++	for (int f = 0; f < n && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; f++) {
++		uint64_t next = ((uint64_t *)fp)[0];
++		pc[f] = (uint64_t)VM_KERNEL_UNSLIDE(((uint64_t *)fp)[1]);
++		if (next <= fp) {
++			break;
++		}
++		fp = next;
++	}
++}
++
++static void
++sweet_tc_note_in(struct sweet_tc_slot *table, timer_call_func_t func, timer_call_param_t p0)
+ {
++	thread_t sweet_tc_where = THREAD_NULL;
+ 	uint64_t key;
+-	uint32_t pid = 0;
++	uint32_t pid = SWEET_TC_FUNC;
+ 	if (func == (timer_call_func_t)thread_timer_expire && p0 != NULL) {
+ 		thread_t thread = (thread_t)p0;
+ 		key = SWEET_TC_THREAD | thread->thread_id;
+ 		pid = (uint32_t)task_pid(get_threadtask(thread));
++		if (pid == 0) {
++			sweet_tc_where = thread;
++		}
+ 	} else {
+-		key = (uint64_t)VM_KERNEL_UNSLIDE(func);
++		key = (uint64_t)VM_KERNEL_UNSLIDE(func) & ~SWEET_TC_THREAD;
+ 	}
+-	for (unsigned probe = 0; probe < 16; probe++) {
+-		unsigned slot = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 57) + probe;
++	struct sweet_tc_slot *sweet_tc = table;
++	for (unsigned probe = 0; probe < 64; probe++) {
++		unsigned slot = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 52) + probe;
+ 		slot %= SWEET_TC_SLOTS;
+ 		uint64_t have = os_atomic_load(&sweet_tc[slot].key, relaxed);
+ 		if (have == 0 && os_atomic_cmpxchg(&sweet_tc[slot].key, 0, key, relaxed)) {
+@@ -933,32 +970,33 @@ sweet_tc_note(timer_call_func_t func, timer_call_param_t p0)
+ 			have = os_atomic_load(&sweet_tc[slot].key, relaxed);
+ 		}
+ 		if (have == key) {
++			if (sweet_tc_where != THREAD_NULL && (os_atomic_load(&sweet_tc[slot].count, relaxed) & 255) == 0) {
++				sweet_tc_backtrace(sweet_tc_where, sweet_tc[slot].pc, 5);
++			}
+ 			os_atomic_inc(&sweet_tc[slot].count, relaxed);
+ 			return;
+ 		}
+ 	}
+ }
+ 
+-/* The timers that fired most since the last call, per second */
+-int sweet_timer_top(char *out, size_t size);
+-int
+-sweet_timer_top(char *out, size_t size)
++static inline void
++sweet_tc_note(timer_call_func_t func, timer_call_param_t p0)
+ {
+-	static uint32_t last[SWEET_TC_SLOTS];
+-	static uint64_t last_at;
+-	uint32_t delta[SWEET_TC_SLOTS];
+-	uint64_t now = mach_absolute_time(), ns = 0;
++	sweet_tc_note_in(sweet_tc, func, p0);
++}
++
++/* The 8 busiest slots of a table since the last call, per second */
++static int
++sweet_tc_top(char *out, size_t size, struct sweet_tc_slot *sweet_tc, uint32_t *last, uint64_t ns)
++{
++	static uint32_t delta[SWEET_TC_SLOTS];         /* 16 KB: not on the stack; callers are the sysctl alone */
+ 	int at = 0;
+-	if (last_at != 0) {
+-		absolutetime_to_nanoseconds(now - last_at, &ns);
+-	}
+ 	for (unsigned i = 0; i < SWEET_TC_SLOTS; i++) {
+ 		uint32_t c = os_atomic_load(&sweet_tc[i].count, relaxed);
+ 		delta[i] = c - last[i];
+ 		last[i] = c;
+ 	}
+-	last_at = now;
+-	for (int k = 0; k < 10 && ns != 0; k++) {
++	for (int k = 0; k < 8 && ns != 0; k++) {
+ 		unsigned best = 0;
+ 		for (unsigned i = 1; i < SWEET_TC_SLOTS; i++) {
+ 			if (delta[i] > delta[best]) {
+@@ -970,17 +1008,60 @@ sweet_timer_top(char *out, size_t size)
+ 		}
+ 		uint64_t key = sweet_tc[best].key, rate = ((uint64_t)delta[best] * NSEC_PER_SEC) / ns;
+ 		if (at < (int)size) {
+-			if (key & SWEET_TC_THREAD) {
+-				at += snprintf(out + at, size - (size_t)at, "%spid %u tid %llu: %llu/s", at ? " | " : "",
+-				    sweet_tc[best].pid, key & ~SWEET_TC_THREAD, rate);
++			if (sweet_tc[best].pid != SWEET_TC_FUNC) {
++				at += snprintf(out + at, size - (size_t)at, " | pid %u tid %llu: %llu/s", sweet_tc[best].pid,
++				    key & ~SWEET_TC_THREAD, rate);
++				for (int f = 0; f < 5 && sweet_tc[best].pc[f] != 0 && at < (int)size; f++) {
++					at += snprintf(out + at, size - (size_t)at, "%s%#llx", f ? " " : " at ", sweet_tc[best].pc[f]);
++				}
+ 			} else {
+-				at += snprintf(out + at, size - (size_t)at, "%s%#llx: %llu/s", at ? " | " : "", key, rate);
++				at += snprintf(out + at, size - (size_t)at, " | %#llx: %llu/s", key | SWEET_TC_THREAD, rate);
+ 			}
+ 		}
+ 		delta[best] = 0;
+ 	}
+ 	return at;
+ }
++
++/* The timers that fired most since the last call, and the heads of the empty pops, per second */
++int sweet_timer_top(char *out, size_t size);
++int
++sweet_timer_top(char *out, size_t size)
++{
++	static uint32_t last_fired[SWEET_TC_SLOTS], last_head[SWEET_TC_SLOTS], last_tq[6];
++	static uint64_t last_at;
++	uint64_t now = mach_absolute_time(), ns = 0;
++	int at = 0;
++	if (last_at != 0) {
++		absolutetime_to_nanoseconds(now - last_at, &ns);
++	}
++	last_at = now;
++	uint64_t tq[6];
++	for (int i = 0; i < 6; i++) {
++		uint32_t c = os_atomic_load(&sweet_tq[i], relaxed);
++		tq[i] = ns ? ((uint64_t)(c - last_tq[i]) * NSEC_PER_SEC) / ns : 0;
++		last_tq[i] = c;
++	}
++	at += snprintf(out, size, "expire/s %llu: nothing %llu, paused %llu, lock skips %llu, back past %llu, <100us %llu",
++	    tq[0], tq[1], tq[2], tq[3], tq[4], tq[5]);
++	if (at < (int)size) {
++		at += snprintf(out + at, size - (size_t)at, "; last empty head: soft %+lld hard %+lld ticks, flags %#x",
++		    sweet_tq_last_soft, sweet_tq_last_hard, sweet_tq_last_flags);
++	}
++	if (at < (int)size) {
++		at += snprintf(out + at, size - (size_t)at, " || fired");
++	}
++	if (at < (int)size) {
++		at += sweet_tc_top(out + at, size - (size_t)at, sweet_tc, last_fired, ns);
++	}
++	if (at < (int)size) {
++		at += snprintf(out + at, size - (size_t)at, " || empty-pop heads");
++	}
++	if (at < (int)size) {
++		at += sweet_tc_top(out + at, size - (size_t)at, sweet_tq_head, last_head, ns);
++	}
++	return at;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ uint64_t
+@@ -1008,6 +1089,10 @@ timer_queue_expire_with_options(
+ 
+ 	/* Next deadline if the time limit is hit */
+ 	uint64_t time_limit_deadline = 0;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	uint32_t sweet_expired = 0;
++	os_atomic_inc(&sweet_tq[0], relaxed);
++#endif
+ 
+ 	timer_queue_lock_spin(queue);
+ 
+@@ -1029,6 +1114,9 @@ timer_queue_expire_with_options(
+ 				    0, 0, 0);
+ 
+ 				counter_inc(&timer_scan_pauses_cnt);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				os_atomic_inc(&sweet_tq[2], relaxed);
++#endif
+ 				time_limit_deadline = now + timer_scan_interval_abs;
+ 				break;
+ 			}
+@@ -1070,6 +1158,9 @@ timer_queue_expire_with_options(
+ 			if (!simple_lock_try(&call->tc_lock, LCK_GRP_NULL)) {
+ 				/* case (2b) lock inversion, dequeue and skip */
+ 				timer_queue_expire_lock_skips++;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				os_atomic_inc(&sweet_tq[3], relaxed);
++#endif
+ 				timer_call_entry_dequeue_async(call);
+ 				call = NULL;
+ 				continue;
+@@ -1104,6 +1195,7 @@ timer_queue_expire_with_options(
+ 			*ttdp = call->tc_ttd;
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			sweet_tc_note(func, param0);    /* 0168 */
++			sweet_expired++;
+ #endif
+ 			(*func)(param0, param1);
+ 			*ttdp = 0;
+@@ -1178,9 +1270,29 @@ timer_queue_expire_with_options(
+ 			cur_deadline = call->tc_pqlink.deadline;
+ 		}
+ 		queue->earliest_soft_deadline = (call->tc_flags & TIMER_CALL_RATELIMITED) ? call->tc_pqlink.deadline: call->tc_soft_deadline;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		uint64_t sweet_now = mach_absolute_time();
++		if (cur_deadline <= sweet_now) {
++			os_atomic_inc(&sweet_tq[4], relaxed);
++		}
++		if (cur_deadline < sweet_now + 1920) {
++			os_atomic_inc(&sweet_tq[5], relaxed);
++			if (sweet_expired == 0) {
++				sweet_tc_note_in(sweet_tq_head, call->tc_func, call->tc_param0);
++				sweet_tq_last_soft = (int64_t)(call->tc_soft_deadline - sweet_now);
++				sweet_tq_last_hard = (int64_t)(call->tc_pqlink.deadline - sweet_now);
++				sweet_tq_last_flags = call->tc_flags;
++			}
++		}
++#endif
+ 	} else {
+ 		queue->earliest_soft_deadline = cur_deadline = UINT64_MAX;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sweet_expired == 0) {
++		os_atomic_inc(&sweet_tq[1], relaxed);
++	}
++#endif
+ 
+ 	timer_queue_unlock(queue);
+ 

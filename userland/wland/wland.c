@@ -702,6 +702,10 @@ static int net(unsigned secs)
 	if (getenv("WLAND_VERBOSE"))
 		verbose_link = atoi(getenv("WLAND_VERBOSE"));
 	link_idle = net_idle;
+	if (getenv("WLAND_IDLE_MS") && atoi(getenv("WLAND_IDLE_MS")) > 0)
+		link_idle_ms = (unsigned)atoi(getenv("WLAND_IDLE_MS"));
+	if (getenv("WLAND_FAST_MS"))
+		link_fast_ms = (unsigned)atoi(getenv("WLAND_FAST_MS"));
 	signal(SIGUSR1, on_usr1);
 	signal(SIGCHLD, SIG_IGN);	/* netsvc children (ipnet.c) reap themselves */
 	if (link_up(net_cb, 5000))

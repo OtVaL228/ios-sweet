@@ -32,7 +32,8 @@ as coming from a device tree (DT) or Linux.
 | Rootless jailbreak: Procursus, SSH, Sileo, ElleKit tweaks | works: apt and Sileo install packages, tweaks load in SpringBoard and apps (see Jailbreak) |
 | Bluetooth audio (A2DP) | works: AAC to headphones, volume (userland/audio SweetCodec "Codec" + "Hawking", btd at 3.2 Mbaud; see Bluetooth) |
 | Speaker audio | works: iOS -> SweetCodec ring -> adspd -> ADSP ASM/ADM/AFE -> TFA9874, started at boot (com.sweet.adspd; see Audio) |
-| CPU frequency | not started |
+| CPU frequency | not started (0156 sweetcpufreq=2 pins the A76s at their top row) |
+| Idle power | interrupt storm fixed (0170 + idle backoff in btd/adspd/wland): ~2.1k timer pops/s, A55s 4-9% busy idle (were 37.7k, 19-37%); see Power |
 
 ## Workflow
 
@@ -495,6 +496,37 @@ GPU plan, in order:
    frame): bound resumed passes by their draws' vertices (scissors are
    full-screen in 83 of 94; 0102 logs that), UBWC for QuartzCore's
    offscreen textures (now linear), render at @2x as the last resort.
+
+## Power (2026-11-17..28)
+
+Measured with xnu 0168-0170's census (`sweetstat kern.sweetpower kern.sweettimers kern.sweetktop`, userland/jb/
+sweetstat.c: read once to prime, again after the interval; the `sysctl` tool asks twice and its answer covers ~3 ms).
+
+- No thermal throttling: the LMh limit (OSM +0x704) stayed at 2995 MHz on all three domains, above every
+  requested row. TSENS (0x0c263000/0x0c265000, 28 sensors named from the DT) read 51-57 C idle, up to 73 C in
+  the storm below. The FG's battery temperature registers 0x4150/0x4151 read 00 00 (SweetBattery's 25 C is its
+  fallback): wrong address, not fixed.
+- Idle on, screen on, sweetcpufreq=2: ~600 mA out of the battery (~2.4 W), the A55s 1.5-2.5 cores busy while
+  processes added up to ~0.3. The rest was interrupts: up to 37.7k virtual timer pops/s (INTID 19) and 10.9k
+  SGI 1 (IPIs), growing with uptime.
+- Cause (0170): SweetCPU registered the CPUs with powergate_latency 0, so cpu_idle_latency stayed 0 and
+  ml_delay_should_spin() answered "early boot" for good: every delay()/IODelay() blocked on a timer, a context
+  switch and an IPI to wake. backboardd's GPU fence waits (sweet_gpu_wait_fence_ns, 64 x delay(20)) were 30k
+  timers/s, the touch thread's I2C (touch_msg) 4.1k. 0170 gives 50 us (boot-arg sweetidlelat, us; 0 as before).
+- Then our daemons' polling: btd usleep(300) 2.5k wakeups/s, adspd and wland 1 ms loops ~700 each. Now: btd
+  polls 300 us for ~20 ms after traffic, then poll()s its socket up to 4 ms (BTD_IDLE_MS; the controller waits
+  behind hardware RFR); adspd 1 ms for 2 ms after a GLINK message, else 5 ms (ADSPD_FAST_MS/ADSPD_IDLE_MS; its
+  PCM stream always runs, a write-done every 21.3 ms, ring of 16 periods); wland 1 ms for 5 ms after GLINK, CE
+  or en0 traffic, else 3 ms (WLAND_FAST_MS/WLAND_IDLE_MS; /dev/wlan has no select). Speaker, Bluetooth audio and
+  Wi-Fi checked after each.
+- 0169 (isb before the timer's EOI, a pop with CNTV_CTL.ISTATUS clear only EOIs) found 11-40 such pops/s: not
+  the storm, kept. Its census splits pops by cause and names the busiest timers (thread, or callout function;
+  kernel threads with the return addresses where they sleep).
+- After (2026-11-28, on the charger): 2.1k pops/s (half are 0170's early idle pops), 556 IPIs/s, ~1.1k timer
+  callouts/s (wland 287, adspd 258, btd 221, touch 205), A55s 9/9/5/4% busy, 54-57 C.
+- Next: a CPU frequency governor (sweetcpufreq=2 holds the A76s at 2419/2841 MHz, the A55s sit at 1632), GPU
+  clock by load (0147 holds 585 MHz), the panel really off when locked (0079 draws black), the idle current
+  measured off the charger.
 
 ## Files app
 

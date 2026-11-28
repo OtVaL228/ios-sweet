@@ -1,0 +1,607 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 5b2145486..3acd19505 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -11,14 +11,32 @@
+  *
+  * Boot-arg sweetcpufreq: 1 (default) reads and logs the tables and the requested rows; 2 asks the A76 domains for
+  * their top row; 3 the A55 domain as well; 0 leaves the block alone.
++ *
++ * 0168: what the power goes to. One line of figures (sysctl kern.sweetpower, and every N s in the log with boot-arg
++ * sweetpower=N, "SWEET POWER:"): the battery's voltage and current (PM8150B FG, as SweetBattery reads it), each
++ * domain's requested and LMh-limited clock (OSM 0x704, LIMITS_CLUSTER_n_REQ of the downstream msm_lmh_dcvs.c and
++ * qcom-cpufreq-hw's reg_current_vote: bits 9:0 in 19.2 MHz), each CPU's busy share since the last line, and the
++ * TSENS temperatures. TSENS v2 (Linux tsens-v2.c): TM blocks 0x0c263000 and 0x0c265000 (Android's iomem), sensor n's
++ * status at 0xa0 + 4n, bit 21 valid, bits 11:0 signed tenths of a degree C; sensor names from the live DT's
++ * thermal zones. Reads only.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
+ #include <machine/machine_routines.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int hz;
++extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern uint64_t sweet_cpu_idle_mach(int cpu);           /* osfmk/kern/sched_prim.c */
++extern uint64_t sweet_cpu_irqs(int cpu);
++extern uint32_t sweet_irq_counts[1024];                 /* osfmk/arm64/sleh.c */
++extern int sweet_kernel_top(char *out, size_t size);
++extern int sweet_timer_top(char *out, size_t size);    /* osfmk/kern/timer_call.c */
+ void sweet_cpufreq_init(void);
+ 
+ #define OSM_SIZE                0x1400u
+@@ -26,6 +44,7 @@ void sweet_cpufreq_init(void);
+ #define OSM_LUT_ROW             32u
+ #define OSM_LUT_ROWS            40u
+ #define OSM_PERF_STATE          0x920u
++#define OSM_CURRENT_VOTE        0x704u          /* 0168: the LMh limit */
+ #define OSM_XO_KHZ              19200u
+ 
+ static const struct {
+@@ -38,6 +57,10 @@ static const struct {
+ 	{ "perfcl (A76, cpu 4-6)", 0x18325800ull, 4, 6, true },
+ 	{ "perfpcl (A76, cpu 7)", 0x18327800ull, 7, 7, true },
+ };
++#define OSM_DOMAINS     (sizeof(sweet_osm) / sizeof(sweet_osm[0]))
++
++static vm_offset_t osm_base[OSM_DOMAINS];
++static uint32_t osm_khz[OSM_DOMAINS][OSM_LUT_ROWS], osm_rows[OSM_DOMAINS];
+ 
+ static inline uint32_t
+ osm_rd(vm_offset_t b, uint32_t off)
+@@ -52,6 +75,258 @@ osm_wr(vm_offset_t b, uint32_t off, uint32_t v)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
++/* 0168 */
++#define TSENS_SIZE              0x1000u
++#define TSENS_STATUS            0xa0u
++#define TSENS_VALID             (1u << 21)
++#define SWEET_CPUS              8
++
++static const struct {
++	uint64_t pa;
++	unsigned count;
++	const char *names;      /* the DT's thermal zones, by sensor */
++} sweet_tsens[] = {
++	{ 0x0c263000ull, 16, "aoss0 a55-0 a55-1 a55-2 a55-3 cpuss0 cpuss1 a76-0 a76-1 a76-2 a76-3 a76-4 a76-5 a76-6 a76-7 gpu0" },
++	{ 0x0c265000ull, 12, "aoss1 wlan video ddr q6 camera cmpss mdm-core npu mdm-vec mdm-scl gpu1" },
++};
++#define TSENS_BLOCKS    (sizeof(sweet_tsens) / sizeof(sweet_tsens[0]))
++
++static vm_offset_t tsens_base[TSENS_BLOCKS];
++static bool sweet_power_ready;
++
++struct sweet_power_snap {
++	uint64_t at;
++	uint64_t idle[SWEET_CPUS];
++	uint64_t irqs[SWEET_CPUS];
++	uint32_t by_intid[1024];
++};
++
++/* A 16-bit FG value and its shadow copy, read until they agree (SweetBattery::readShadow) */
++static bool
++fg_read16(unsigned address, unsigned copy, uint16_t *value)
++{
++	for (unsigned attempt = 0; attempt < 4; attempt++) {
++		uint8_t lo, hi, lo2, hi2;
++		if (sweet_spmi_read(2, address, &lo) || sweet_spmi_read(2, address + 1, &hi) ||
++		    sweet_spmi_read(2, copy, &lo2) || sweet_spmi_read(2, copy + 1, &hi2)) {
++			return false;
++		}
++		if (lo == lo2 && hi == hi2) {
++			*value = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
++			return true;
++		}
++	}
++	return false;
++}
++
++/* One line of figures; snap holds the previous line's CPU times (at == 0: none yet) */
++static int
++sweet_power_line(char *out, size_t size, struct sweet_power_snap *snap)
++{
++	int at = 0;
++#define PUT(...) do { if (at < (int)size) at += snprintf(out + at, size - (size_t)at, __VA_ARGS__); } while (0)
++	uint16_t rv, ri;
++	uint8_t tlo = 0, thi = 0;
++	if (fg_read16(0x41a0, 0x41a6, &rv) && fg_read16(0x41a2, 0x41a8, &ri)) {
++		/* FG current: positive = out of the battery, 488.281 uA */
++		int ma = (int)(((int64_t)(int16_t)ri * 488281) / 1000000);
++		PUT("bat %umV %dmA%s", (unsigned)(((uint64_t)rv * 122070u) / 1000000u), ma < 0 ? -ma : ma,
++		    ma < 0 ? " in" : " out");
++	} else {
++		PUT("bat ?");
++	}
++	if (!sweet_spmi_read(2, 0x4150, &tlo) && !sweet_spmi_read(2, 0x4151, &thi)) {
++		PUT(" (temp regs %02x %02x)", thi, tlo);
++	}
++
++	PUT(" | MHz req/lim");
++	for (unsigned d = 0; d < OSM_DOMAINS; d++) {
++		vm_offset_t b = osm_base[d];
++		if (b == 0) {
++			continue;
++		}
++		uint32_t row = osm_rd(b, OSM_PERF_STATE);
++		uint32_t lim = (osm_rd(b, OSM_CURRENT_VOTE) & 0x3ffu) * OSM_XO_KHZ;
++		PUT(" %s %u/%u", d == 0 ? "A55" : d == 1 ? "A76" : "A76+", row < osm_rows[d] ? osm_khz[d][row] / 1000 : 0,
++		    lim / 1000);
++	}
++
++	uint64_t now = mach_absolute_time(), idle[SWEET_CPUS], irqs[SWEET_CPUS];
++	for (int c = 0; c < SWEET_CPUS; c++) {
++		idle[c] = sweet_cpu_idle_mach(c);
++		irqs[c] = sweet_cpu_irqs(c);
++	}
++	if (snap->at != 0 && now > snap->at) {
++		uint64_t span = now - snap->at;
++		PUT(" | busy%%");
++		for (int c = 0; c < SWEET_CPUS; c++) {
++			uint64_t i = idle[c] > snap->idle[c] ? idle[c] - snap->idle[c] : 0;
++			PUT(" %u", i >= span ? 0u : (unsigned)(((span - i) * 100) / span));
++		}
++		uint64_t ns;
++		absolutetime_to_nanoseconds(span, &ns);
++		PUT(" | irq/s");
++		for (int c = 0; c < SWEET_CPUS && ns != 0; c++) {
++			PUT(" %llu", ((irqs[c] - snap->irqs[c]) * NSEC_PER_SEC) / ns);
++		}
++		/* the busiest INTIDs: 27 the virtual timer, below 16 IPIs, 32 and up SPIs (the DT's number + 32) */
++		uint32_t top_id[6], top_n[6] = { 0 };
++		for (uint32_t i = 0; i < 1024; i++) {
++			uint32_t d = os_atomic_load(&sweet_irq_counts[i], relaxed) - snap->by_intid[i];
++			for (int k = 0; k < 6; k++) {
++				if (d > top_n[k]) {
++					memmove(&top_id[k + 1], &top_id[k], sizeof(top_id[0]) * (size_t)(5 - k));
++					memmove(&top_n[k + 1], &top_n[k], sizeof(top_n[0]) * (size_t)(5 - k));
++					top_id[k] = i;
++					top_n[k] = d;
++					break;
++				}
++			}
++		}
++		PUT(" | top intid/s");
++		for (int k = 0; k < 6 && top_n[k] != 0 && ns != 0; k++) {
++			PUT(" %u:%llu", top_id[k], ((uint64_t)top_n[k] * NSEC_PER_SEC) / ns);
++		}
++	}
++	snap->at = now;
++	memcpy(snap->idle, idle, sizeof(idle));
++	memcpy(snap->irqs, irqs, sizeof(irqs));
++	for (uint32_t i = 0; i < 1024; i++) {
++		snap->by_intid[i] = os_atomic_load(&sweet_irq_counts[i], relaxed);
++	}
++
++	PUT(" | C");
++	for (unsigned t = 0; t < TSENS_BLOCKS; t++) {
++		const char *name = sweet_tsens[t].names;
++		for (unsigned n = 0; n < sweet_tsens[t].count; n++) {
++			const char *end = strchr(name, ' ');
++			int len = end ? (int)(end - name) : (int)strlen(name);
++			uint32_t v = tsens_base[t] ? osm_rd(tsens_base[t], TSENS_STATUS + 4 * n) : 0;
++			if (v & TSENS_VALID) {
++				int deci = (int)(v & 0xfffu);
++				if (deci & 0x800) {
++					deci -= 0x1000;
++				}
++				PUT(" %.*s %d", len, name, deci / 10);
++			} else {
++				PUT(" %.*s ?", len, name);
++			}
++			name = end ? end + 1 : name + len;
++		}
++	}
++#undef PUT
++	return at;
++}
++
++static int
++sysctl_sweetpower SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static struct sweet_power_snap snap;
++	char line[640];
++	if (!sweet_power_ready) {
++		return SYSCTL_OUT(req, "off", 4);
++	}
++	int len = sweet_power_line(line, sizeof(line), &snap);
++	if (len >= (int)sizeof(line)) {
++		len = sizeof(line) - 1;
++	}
++	return SYSCTL_OUT(req, line, (size_t)len + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetpower, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweetpower, "A",
++    "SWEET power figures (0168)");
++
++/* The busiest kernel_task threads since the last read (osfmk/kern/sched_prim.c) */
++static int
++sysctl_sweetktop SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char line[1024];
++	int len = sweet_kernel_top(line, sizeof(line));
++	if (len >= (int)sizeof(line)) {
++		len = sizeof(line) - 1;
++	}
++	return SYSCTL_OUT(req, line, (size_t)len + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetktop, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweetktop, "A",
++    "SWEET busiest kernel threads (0168)");
++
++/* The timers that fired most since the last read */
++static int
++sysctl_sweettimers SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char line[1024];
++	int len = sweet_timer_top(line, sizeof(line));
++	if (len >= (int)sizeof(line)) {
++		len = sizeof(line) - 1;
++	}
++	return SYSCTL_OUT(req, line, (size_t)len + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweettimers, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweettimers, "A",
++    "SWEET timers that fire most (0168)");
++
++static uint32_t sweet_power_secs;
++
++/* The log keeps ~250 bytes of a printf: the line in pieces of up to 200, cut at a space */
++static void
++sweet_power_print(char *line)
++{
++	int len = (int)strlen(line), at = 0;
++	while (at < len) {
++		int n = len - at;
++		if (n > 200) {
++			n = 200;
++			while (n > 100 && line[at + n] != ' ') {
++				n--;
++			}
++		}
++		printf("SWEET POWER:%s %.*s\n", at ? " +" : "", n, line + at);
++		at += n;
++		while (line[at] == ' ') {
++			at++;
++		}
++	}
++}
++
++static void
++sweet_power_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	static struct sweet_power_snap snap;
++	char line[640];
++	for (;;) {
++		(void)sweet_power_line(line, sizeof(line), &snap);
++		sweet_power_print(line);
++		(void)tsleep(&chan, PZERO, "sweetpwr", (int)sweet_power_secs * hz);
++	}
++}
++
++static void
++sweet_power_init(void)
++{
++	printf("SWEET POWER: mapping TSENS\n");
++	for (unsigned t = 0; t < TSENS_BLOCKS; t++) {
++		tsens_base[t] = ml_io_map(sweet_tsens[t].pa, TSENS_SIZE);
++	}
++	sweet_power_ready = true;
++	(void)PE_parse_boot_argn("sweetpower", &sweet_power_secs, sizeof(sweet_power_secs));
++	if (sweet_power_secs != 0) {
++		thread_t thread;
++		if (kernel_thread_start(sweet_power_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	} else {
++		char line[640];
++		static struct sweet_power_snap snap;
++		(void)sweet_power_line(line, sizeof(line), &snap);
++		sweet_power_print(line);
++	}
++}
++
+ void
+ sweet_cpufreq_init(void)
+ {
+@@ -61,13 +336,13 @@ sweet_cpufreq_init(void)
+ 		printf("SWEET CPUFREQ: off (sweetcpufreq=0)\n");
+ 		return;
+ 	}
+-	for (unsigned d = 0; d < sizeof(sweet_osm) / sizeof(sweet_osm[0]); d++) {
++	for (unsigned d = 0; d < OSM_DOMAINS; d++) {
+ 		vm_offset_t b = ml_io_map(sweet_osm[d].pa, OSM_SIZE);
+ 		if (b == 0) {
+ 			continue;
+ 		}
+ 		/* the table's rows up to the first repeated one (the rest of the 40 repeat the top) */
+-		uint32_t khz[OSM_LUT_ROWS], rows = 0;
++		uint32_t *khz = osm_khz[d], rows = 0;
+ 		char line[400];
+ 		int at = 0;
+ 		for (uint32_t i = 0; i < OSM_LUT_ROWS; i++) {
+@@ -90,6 +365,9 @@ sweet_cpufreq_init(void)
+ 			printf("SWEET CPUFREQ: %s: asked row %u (%u MHz), reads back %u\n", sweet_osm[d].name, rows - 1,
+ 			    khz[rows - 1] / 1000, osm_rd(b, OSM_PERF_STATE));
+ 		}
++		osm_rows[d] = rows;
++		osm_base[d] = b;
+ 	}
++	sweet_power_init();
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 24f1abccb..7ff606303 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1847,6 +1847,11 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(SWEET)
++/* 0168: interrupts taken by INTID, for bsd/dev/sweet_cpufreq.c's census */
++uint32_t sweet_irq_counts[1024];
++#endif
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -1867,6 +1872,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+ 	}
++	os_atomic_inc(&sweet_irq_counts[intid & 1023], relaxed);
+ 	if (intid == sweet_vtimer_intid) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 856b16346..f25dc9d2a 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5073,6 +5073,128 @@ sweet_check_idle_hint(processor_set_t pset, processor_t hint, thread_t thread)
+ 	cpumap_t pref = want_big ? (idle & big) : (idle & ~big);
+ 	return pref ? processor_array[lsb_first(pref)] : hint;
+ }
++
++/* 0168: a CPU's idle time so far (Mach time), for bsd/dev/sweet_cpufreq.c's load figures; 0 for no such CPU */
++uint64_t sweet_cpu_idle_mach(int cpu);
++uint64_t
++sweet_cpu_idle_mach(int cpu)
++{
++	if (cpu < 0 || cpu >= MAX_SCHED_CPUS || processor_array[cpu] == PROCESSOR_NULL) {
++		return 0;
++	}
++	struct recount_usage usage;
++	uint64_t idle = 0;
++	recount_processor_usage(&processor_array[cpu]->pr_recount, &usage, &idle);
++	return idle;
++}
++
++#include <arm/cpu_data_internal.h>
++
++/* 0168: interrupts a CPU has taken so far (IRQ exceptions, IPIs and timer ones together) */
++uint64_t sweet_cpu_irqs(int cpu);
++uint64_t
++sweet_cpu_irqs(int cpu)
++{
++	if (cpu < 0 || cpu >= MAX_CPUS || CpuDataEntries[cpu].cpu_data_vaddr == NULL) {
++		return 0;
++	}
++	cpu_stat_t *st = &CpuDataEntries[cpu].cpu_data_vaddr->cpu_stat;
++	return st->irq_ex_cnt + st->ipi_cnt + st->timer_cnt;
++}
++
++/*
++ * 0168: the kernel_task threads that ran most since the last call: thread id, priority, share of one CPU, and the
++ * return addresses of their last switch (unslid, frame-pointer walk inside their kernel stack) to look up in the
++ * kernel's symbols. ps does not show kernel_task here.
++ */
++#define SWEET_KTOP_SLOTS        512
++#define SWEET_KTOP_SHOW         4
++#define SWEET_KTOP_FRAMES       8
++static struct {
++	uint64_t tid;
++	uint64_t mach;
++} sweet_ktop_last[SWEET_KTOP_SLOTS];
++static uint64_t sweet_ktop_at;
++
++int sweet_kernel_top(char *out, size_t size);
++int
++sweet_kernel_top(char *out, size_t size)
++{
++	static LCK_GRP_DECLARE(sweet_ktop_grp, "sweet_ktop");
++	static LCK_MTX_DECLARE(sweet_ktop_mtx, &sweet_ktop_grp);
++	struct {
++		thread_t thread;
++		uint64_t tid, delta;
++		int pri;
++	} top[SWEET_KTOP_SHOW] = {};
++	struct {
++		uint64_t tid, mach;
++	} *now_times;
++	unsigned count = 0;
++	int at = 0;
++#define KPUT(...) do { if (at < (int)size) at += snprintf(out + at, size - (size_t)at, __VA_ARGS__); } while (0)
++
++	now_times = kalloc_data(sizeof(*now_times) * SWEET_KTOP_SLOTS, Z_WAITOK | Z_ZERO);
++	if (now_times == NULL) {
++		return snprintf(out, size, "no memory");
++	}
++	lck_mtx_lock(&sweet_ktop_mtx);
++	uint64_t now = mach_absolute_time(), span = sweet_ktop_at ? now - sweet_ktop_at : 0;
++	task_lock(kernel_task);
++	thread_t thread;
++	queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
++		uint64_t tid = thread->thread_id, mach = recount_thread_time_mach(thread), before = mach;
++		for (unsigned i = 0; i < SWEET_KTOP_SLOTS; i++) {
++			if (sweet_ktop_last[i].tid == tid) {
++				before = sweet_ktop_last[i].mach;
++				break;
++			}
++		}
++		if (count < SWEET_KTOP_SLOTS) {
++			now_times[count].tid = tid;
++			now_times[count].mach = mach;
++			count++;
++		}
++		uint64_t delta = mach > before ? mach - before : 0;
++		for (unsigned k = 0; k < SWEET_KTOP_SHOW; k++) {
++			if (delta > top[k].delta) {
++				memmove(&top[k + 1], &top[k], sizeof(top[0]) * (SWEET_KTOP_SHOW - 1 - k));
++				top[k].thread = thread;
++				top[k].tid = tid;
++				top[k].delta = delta;
++				top[k].pri = thread->sched_pri;
++				break;
++			}
++		}
++	}
++	KPUT("kernel_task %u threads", kernel_task->thread_count);
++	for (unsigned k = 0; k < SWEET_KTOP_SHOW && top[k].thread != THREAD_NULL && span != 0; k++) {
++		thread_t t = top[k].thread;
++		KPUT(" | tid %llu pri %d %llu%%", top[k].tid, top[k].pri, (top[k].delta * 100) / span);
++		vm_offset_t lo = t->kernel_stack, hi = lo + kernel_stack_size;
++		if (lo == 0 || t->machine.kstackptr < lo || t->machine.kstackptr >= hi) {
++			continue;
++		}
++		struct arm_kernel_saved_state *ss = (struct arm_kernel_saved_state *)t->machine.kstackptr;
++		uint64_t fp = ss->fp;
++		KPUT(" at %#lx", (unsigned long)VM_KERNEL_UNSLIDE(ss->lr));
++		for (int f = 0; f < SWEET_KTOP_FRAMES && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; f++) {
++			uint64_t next = ((uint64_t *)fp)[0], lr = ((uint64_t *)fp)[1];
++			KPUT(" %#lx", (unsigned long)VM_KERNEL_UNSLIDE(lr));
++			if (next <= fp) {
++				break;
++			}
++			fp = next;
++		}
++	}
++	task_unlock(kernel_task);
++	memcpy(sweet_ktop_last, now_times, sizeof(*now_times) * SWEET_KTOP_SLOTS);
++	sweet_ktop_at = now;
++	lck_mtx_unlock(&sweet_ktop_mtx);
++	kfree_data(now_times, sizeof(*now_times) * SWEET_KTOP_SLOTS);
++#undef KPUT
++	return at;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ /*
+diff --git a/osfmk/kern/timer_call.c b/osfmk/kern/timer_call.c
+index f8c81800d..9035df85d 100644
+--- a/osfmk/kern/timer_call.c
++++ b/osfmk/kern/timer_call.c
+@@ -895,6 +895,94 @@ timer_queue_shutdown(
+ 
+ 
+ static uint32_t timer_queue_expire_lock_skips;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/sched_prim.h>
++/*
++ * 0168: which timers fire, for the power census (sysctl kern.sweettimers): by callout function, and a thread's own
++ * timer (a sleep with a deadline: usleep, IOSleep, assert_wait_deadline) by thread. Counted from the callout loop,
++ * any CPU, without locks: a slot is claimed by compare-and-swap of its key.
++ */
++#define SWEET_TC_SLOTS          128
++#define SWEET_TC_THREAD         (1ull << 63)
++static struct {
++	uint64_t key;
++	uint32_t pid;
++	uint32_t count;
++} sweet_tc[SWEET_TC_SLOTS];
++
++static void
++sweet_tc_note(timer_call_func_t func, timer_call_param_t p0)
++{
++	uint64_t key;
++	uint32_t pid = 0;
++	if (func == (timer_call_func_t)thread_timer_expire && p0 != NULL) {
++		thread_t thread = (thread_t)p0;
++		key = SWEET_TC_THREAD | thread->thread_id;
++		pid = (uint32_t)task_pid(get_threadtask(thread));
++	} else {
++		key = (uint64_t)VM_KERNEL_UNSLIDE(func);
++	}
++	for (unsigned probe = 0; probe < 16; probe++) {
++		unsigned slot = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 57) + probe;
++		slot %= SWEET_TC_SLOTS;
++		uint64_t have = os_atomic_load(&sweet_tc[slot].key, relaxed);
++		if (have == 0 && os_atomic_cmpxchg(&sweet_tc[slot].key, 0, key, relaxed)) {
++			sweet_tc[slot].pid = pid;
++			have = key;
++		} else if (have == 0) {
++			have = os_atomic_load(&sweet_tc[slot].key, relaxed);
++		}
++		if (have == key) {
++			os_atomic_inc(&sweet_tc[slot].count, relaxed);
++			return;
++		}
++	}
++}
++
++/* The timers that fired most since the last call, per second */
++int sweet_timer_top(char *out, size_t size);
++int
++sweet_timer_top(char *out, size_t size)
++{
++	static uint32_t last[SWEET_TC_SLOTS];
++	static uint64_t last_at;
++	uint32_t delta[SWEET_TC_SLOTS];
++	uint64_t now = mach_absolute_time(), ns = 0;
++	int at = 0;
++	if (last_at != 0) {
++		absolutetime_to_nanoseconds(now - last_at, &ns);
++	}
++	for (unsigned i = 0; i < SWEET_TC_SLOTS; i++) {
++		uint32_t c = os_atomic_load(&sweet_tc[i].count, relaxed);
++		delta[i] = c - last[i];
++		last[i] = c;
++	}
++	last_at = now;
++	for (int k = 0; k < 10 && ns != 0; k++) {
++		unsigned best = 0;
++		for (unsigned i = 1; i < SWEET_TC_SLOTS; i++) {
++			if (delta[i] > delta[best]) {
++				best = i;
++			}
++		}
++		if (delta[best] == 0) {
++			break;
++		}
++		uint64_t key = sweet_tc[best].key, rate = ((uint64_t)delta[best] * NSEC_PER_SEC) / ns;
++		if (at < (int)size) {
++			if (key & SWEET_TC_THREAD) {
++				at += snprintf(out + at, size - (size_t)at, "%spid %u tid %llu: %llu/s", at ? " | " : "",
++				    sweet_tc[best].pid, key & ~SWEET_TC_THREAD, rate);
++			} else {
++				at += snprintf(out + at, size - (size_t)at, "%s%#llx: %llu/s", at ? " | " : "", key, rate);
++			}
++		}
++		delta[best] = 0;
++	}
++	return at;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ uint64_t
+ timer_queue_expire_with_options(
+ 	mpqueue_head_t          *queue,
+@@ -1014,6 +1102,9 @@ timer_queue_expire_with_options(
+ 			 */
+ 			uint64_t *ttdp = &current_processor()->timer_call_ttd;
+ 			*ttdp = call->tc_ttd;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_tc_note(func, param0);    /* 0168 */
++#endif
+ 			(*func)(param0, param1);
+ 			*ttdp = 0;
+ #if CONFIG_DTRACE
