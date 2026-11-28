@@ -1,0 +1,177 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 8cca326a1..c8b4e370c 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -83,6 +83,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
+     "   {"
++    "     'IOClass'         = AppleARMBacklight;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleARMBacklight;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleMobileFileIntegrity;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleMobileFileIntegrity;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index b10420f12..bcef16864 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetBacklight.cpp                              optional iokitcpp
+ iokit/Kernel/arm/SweetAMFI.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
+diff --git a/iokit/Kernel/arm/SweetBacklight.cpp b/iokit/Kernel/arm/SweetBacklight.cpp
+new file mode 100644
+index 000000000..f15bce5e4
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -0,0 +1,143 @@
++/*
++ * AppleARMBacklight for SWEET (guacamole) (0175): the service CoreBrightness drives the display brightness
++ * through. backboardd's CoreBrightness (CBDisplayContaineriOS) matches IOServiceMatching("AppleARMBacklight")
++ * with "backlight-control" = true and reads/writes "IODisplayParameters" -> "brightness" (dyld shared cache
++ * strings, iOS 16.7); nothing here had one, so the Control Center slider changed nothing. The panel's brightness
++ * goes out as DCS 0x51 through 0173 (bsd/dev/sweet_dsi.c, needs sweetdsi=2).
++ *
++ * Every setProperties() is kept in "SweetLastSet" (the last four, serialized: read with ioreg over SSH). The
++ * slider (2026-11-29) sends {FadePeriod, brightness, backlight-level} with brightness 0..65536 (25130 mid-way),
++ * besides DisplayBrightnessSliderPosition and DisplayBrightness {Nits...}. brightness (also accepted inside
++ * IODisplayParameters, or as {value}) goes onto sweetblmin (default 10)..1023: at 0 -> 0 the panel was black.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSSerialize.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int sweet_dsi_brightness(int level);
++
++#define SWEET_BL_MAX    65536u
++#define SWEET_BL_START  ((200u * SWEET_BL_MAX) / 1023u)        /* the DT's default 0xc8, near what ABL leaves */
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++
++private:
++	char     fLog[4][256];
++	unsigned fLogNext;
++	uint32_t fValue;
++	uint32_t fMin;
++
++	void publish(void);
++	bool findBrightness(OSObject *obj, uint64_t *value, int depth);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publish(void)
++{
++	OSDictionary *params = OSDictionary::withCapacity(1);
++	OSDictionary *bright = OSDictionary::withCapacity(3);
++	OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(SWEET_BL_MAX, 32);
++	OSNumber *value = OSNumber::withNumber(fValue, 32);
++	if (params && bright && min && max && value) {
++		bright->setObject("min", min);
++		bright->setObject("max", max);
++		bright->setObject("value", value);
++		params->setObject("brightness", bright);
++		setProperty("IODisplayParameters", params);
++	}
++	OSSafeReleaseNULL(min);
++	OSSafeReleaseNULL(max);
++	OSSafeReleaseNULL(value);
++	OSSafeReleaseNULL(bright);
++	OSSafeReleaseNULL(params);
++}
++
++bool
++AppleARMBacklight::findBrightness(OSObject *obj, uint64_t *value, int depth)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, obj);
++	if (d == NULL || depth > 3) {
++		return false;
++	}
++	OSObject *b = d->getObject("brightness");
++	if (OSNumber *n = OSDynamicCast(OSNumber, b)) {
++		*value = n->unsigned64BitValue();
++		return true;
++	}
++	if (OSDictionary *bd = OSDynamicCast(OSDictionary, b)) {
++		if (OSNumber *n = OSDynamicCast(OSNumber, bd->getObject("value"))) {
++			*value = n->unsigned64BitValue();
++			return true;
++		}
++	}
++	return findBrightness(d->getObject("IODisplayParameters"), value, depth + 1);
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSSerialize *s = OSSerialize::withCapacity(256);
++	if (s != NULL && properties->serialize(s)) {
++		unsigned i = fLogNext++ % 4;
++		strlcpy(fLog[i], s->text(), sizeof(fLog[i]));
++		char all[4 * 260];
++		all[0] = 0;
++		for (unsigned k = 0; k < 4; k++) {
++			unsigned j = (fLogNext + k) % 4;
++			if (fLog[j][0]) {
++				strlcat(all, fLog[j], sizeof(all));
++				strlcat(all, " || ", sizeof(all));
++			}
++		}
++		setProperty("SweetLastSet", all);
++		if (fLogNext <= 8) {
++			IOLog("SWEET BL: setProperties %s\n", fLog[i]);
++		}
++	}
++	OSSafeReleaseNULL(s);
++	uint64_t v;
++	if (findBrightness(properties, &v, 0)) {
++		if (v > SWEET_BL_MAX) {
++			v = SWEET_BL_MAX;
++		}
++		fValue = (uint32_t)v;
++		publish();
++		int level = (int)(fMin + (v * (1023u - fMin) + SWEET_BL_MAX / 2) / SWEET_BL_MAX);
++		(void)sweet_dsi_brightness(level);
++	}
++	return kIOReturnSuccess;
++}
++
++bool
++AppleARMBacklight::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fValue = SWEET_BL_START;
++	fMin = 10;
++	PE_parse_boot_argn("sweetblmin", &fMin, sizeof(fMin));
++	if (fMin > 512) {
++		fMin = 512;
++	}
++	setProperty("backlight-control", true);
++	publish();
++	registerService();
++	IOLog("SWEET BL: AppleARMBacklight registered (brightness 0..%u)\n", SWEET_BL_MAX);
++	return true;
++}
++#endif /* SWEET */

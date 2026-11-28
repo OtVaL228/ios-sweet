@@ -33,7 +33,7 @@ as coming from a device tree (DT) or Linux.
 | Bluetooth audio (A2DP) | works: AAC to headphones, volume (userland/audio SweetCodec "Codec" + "Hawking", btd at 3.2 Mbaud; see Bluetooth) |
 | Speaker audio | works: iOS -> SweetCodec ring -> adspd -> ADSP ASM/ADM/AFE -> TFA9874, started at boot (com.sweet.adspd; see Audio) |
 | CPU frequency | governor + touch boost (0171, sweetcpufreq=4): idle 564-580 mA vs 648-721 with sweetcpufreq=2 |
-| Display power | panel sleeps when iOS turns the display off (0173/0174, sweetdsi=2): locked ~370 mA (was ~590); brightness by sysctl only |
+| Display power | panel sleeps when iOS turns the display off (0173/0174, sweetdsi=2): locked ~318 mA with adspd's idle stop (was ~590); brightness slider works (0175) |
 | Idle power | interrupt storm fixed (0170 + idle backoff in btd/adspd/wland): ~2.1k timer pops/s, A55s 4-9% busy idle (were 37.7k, 19-37%); see Power |
 
 ## Workflow
@@ -546,9 +546,13 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   0..1023; the boot leaves it near the DT default 0xc8), kern.sweetdsi_power (0x28+0x10 / 0x11+0x29). Home
   screen: ~715 mA at 1023, ~595 at 16; panel asleep ~470 against ~620 on.
 - 0174: display off from iOS (RequestPowerChange 0) also sleeps the panel, on wakes it, from a thread call
-  (sweetfbpanel=0 keeps 0079's black only). Locked: 341-413 mA (was ~590). Brightness from iOS is not wired:
-  CoreBrightness (CBDisplayContaineriOS) looks for an AppleARMBacklight service with "backlight-control"
-  (IODisplayParameters / IOMFBBrightnessLevel), none exists here.
+  (sweetfbpanel=0 keeps 0079's black only). Locked: 341-413 mA (was ~590).
+- 0175, brightness from iOS: CoreBrightness (CBDisplayContaineriOS) matches an AppleARMBacklight service with
+  "backlight-control"; iokit/Kernel/arm/SweetBacklight.cpp publishes one on IOResources with IODisplayParameters
+  brightness {0, 65536}. The slider sets {FadePeriod, brightness, backlight-level} (0..65536), mapped onto DCS
+  0x51 sweetblmin (10)..1023 (0 -> 0 was a black panel); it also sends DisplayBrightnessSliderPosition and
+  DisplayBrightness {Nits = 0}, ignored. "SweetLastSet" keeps the last four writes (ioreg). FadePeriod is not
+  honoured (the level is set at once).
 - adspd idle stop: the speaker stream always ran (silence too) with the AFE port's I2S clock and both TFA9874
   on. Display off: ~345 mA; amps off alone within noise; `pcm off` + `afe off` ~313. After 10 s without the
   ring's wpos moving (ADSPD_IDLE_STOP_S) adspd turns the amps off, stops the stream, then the AFE; on audio,
