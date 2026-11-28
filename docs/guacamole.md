@@ -549,6 +549,12 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   (sweetfbpanel=0 keeps 0079's black only). Locked: 341-413 mA (was ~590). Brightness from iOS is not wired:
   CoreBrightness (CBDisplayContaineriOS) looks for an AppleARMBacklight service with "backlight-control"
   (IODisplayParameters / IOMFBBrightnessLevel), none exists here.
+- adspd idle stop: the speaker stream always ran (silence too) with the AFE port's I2S clock and both TFA9874
+  on. Display off: ~345 mA; amps off alone within noise; `pcm off` + `afe off` ~313. After 10 s without the
+  ring's wpos moving (ADSPD_IDLE_STOP_S) adspd turns the amps off, stops the stream, then the AFE; on audio,
+  AFE and the stream on silence, the amps after 2 periods, then the ring from where the sound began (it may
+  lag 16 periods once). Amps up before the stream played white noise: a pop at every start. Resume takes
+  ~200-245 ms, a keyboard click plays that late, not lost. Locked: 312-325 mA.
 
 ## Files app
 

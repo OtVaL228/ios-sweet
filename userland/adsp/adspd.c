@@ -918,13 +918,19 @@ static unsigned pcm_inflight, pcm_written, pcm_done;
 static uint64_t pcm_until;	/* edge_ms() when the tone ends */
 static double pcm_phase;
 static struct sweetpcm *pcm_ring;	/* SweetCodec's ring (`pcm on`), else the tone */
+static struct sweetpcm *pcm_ring_map;	/* the ring's one mapping, kept over `pcm off` */
 static unsigned pcm_underruns, pcm_skips;
+static unsigned pcm_lag_max = 4;	/* periods the reader may lag before it skips ahead (16 once after an idle stop) */
 
 /* the ring file SweetCodec maps: made here, mode 0666 (mediaserverd runs as mobile) */
 static int pcm_ring_open(void)
 {
 	if (pcm_ring)
 		return 0;
+	if (pcm_ring_map) {			/* again after `pcm off`: from where the reader stopped */
+		pcm_ring = pcm_ring_map;
+		return 0;
+	}
 	int fd = open(SWEETPCM_PATH, O_RDWR | O_CREAT, 0666);
 	if (fd < 0 || ftruncate(fd, SWEETPCM_SIZE) || fchmod(fd, 0666)) {
 		perror(SWEETPCM_PATH);
@@ -938,7 +944,7 @@ static int pcm_ring_open(void)
 		perror("mmap " SWEETPCM_PATH);
 		return -1;
 	}
-	pcm_ring = m;
+	pcm_ring = pcm_ring_map = m;
 	if (pcm_ring->magic != SWEETPCM_MAGIC || pcm_ring->frames != SWEETPCM_FRAMES) {
 		memset(pcm_ring, 0, sizeof(*pcm_ring) - sizeof(pcm_ring->data));
 		pcm_ring->rate = SWEETPCM_RATE;
@@ -957,13 +963,14 @@ static void pcm_fill_ring(int16_t *s)
 {
 	const uint32_t n = PCM_PERIOD / 4;
 	uint64_t w = pcm_ring->wpos, r = pcm_ring->rpos;
-	if (w - r > 4 * n || w < r) {
+	if (w - r > pcm_lag_max * n || w < r) {
 		r = w - 2 * n;
 		pcm_skips++;
 	}
 	if (w - r < n) {
 		memset(s, 0, PCM_PERIOD);
 		pcm_underruns++;
+		pcm_lag_max = 4;		/* caught up */
 		return;
 	}
 	for (uint32_t i = 0; i < n; i++) {
@@ -1837,6 +1844,73 @@ static void command(char *line)
 }
 
 /*
+ * Idle stop: the stream always ran, silence too, with the AFE port's I2S clock and both TFA9874 on. 2026-11-29,
+ * display off: ~340 mA, ~313 with `pcm off` and `afe off` (amps off alone ~5 mA, within noise). When SweetCodec
+ * has not moved the ring's wpos for ADSPD_IDLE_STOP_S (10; 0 never): `tfa off`, the ring stops feeding the ADSP,
+ * the periods in flight drain, `afe off`. Once wpos moves: `afe on` and the stream on silence; after 2 periods
+ * `tfa init`, then the ring from where the sound began (it may lag 16 periods this once instead of 4, so a
+ * keyboard click plays ~0.1-0.2 s late rather than to amps still off).
+ * The amps come up only on a running stream and go down before it stops: started the other way round (afe
+ * on, tfa init, then the stream) they played white noise until the stream ran, a pop at every start. The
+ * amps need the I2S clock for init.
+ */
+#define TFA_PATH "/var/local/bin/tfa"
+static unsigned idle_stop_ms = 10000;
+static int idle_state;			/* 0 playing, 1 draining, 2 stopped, 3 stream running, amps still off */
+static uint64_t idle_wpos, idle_since;
+static unsigned idle_done;		/* pcm_done when the stream came back */
+
+static void run_exec(char *args);
+
+static void idle_stop_service(void)
+{
+	if (!idle_stop_ms || !pcm_ring_map || (idle_state == 0 && !pcm_ring))
+		return;			/* not started from the ring (boot script, `pcm on`), or a tone */
+	uint64_t now = edge_ms(), w = pcm_ring_map->wpos;
+	if (w != idle_wpos) {
+		idle_wpos = w;
+		idle_since = now;
+		if (idle_state == 2) {
+			printf("[%6llu] idle: audio again, AFE and the stream on silence\n", (unsigned long long)now);
+			command((char[]){ "afe on" });
+			pcm_until = edge_ms();		/* no tone: write-done keeps refilling silence for 500 ms */
+			if (!pcm_start() && !pcm_inflight)
+				for (unsigned i = 0; i < PCM_INFLIGHT; i++) {
+					pcm_fill(i);
+					pcm_write(i);
+				}
+			idle_state = 3;
+		} else if (idle_state == 1) {
+			idle_state = 0;
+			pcm_ring_play(1);
+		}
+		if (idle_state != 3)
+			return;
+	}
+	if (idle_state == 3 && pcm_done >= idle_done + 2) {
+		char tfa[] = TFA_PATH " init";
+		run_exec(tfa);
+		idle_state = 0;
+		pcm_lag_max = 16;
+		pcm_ring_play(1);
+		printf("[%6llu] idle: amps on, the ring again\n", (unsigned long long)edge_ms());
+	} else if (idle_state == 0 && now - idle_since >= idle_stop_ms) {
+		char tfa[] = TFA_PATH " off";
+		printf("[%6llu] idle: no audio for %u ms, amps off, stopping the stream\n", (unsigned long long)now,
+		       idle_stop_ms);
+		run_exec(tfa);
+		pcm_ring_play(0);
+		idle_state = 1;
+	} else if (idle_state == 1 && pcm_inflight == 0) {
+		command((char[]){ "afe off" });
+		idle_state = 2;
+		printf("[%6llu] idle: AFE off\n", (unsigned long long)edge_ms());
+	}
+	if (idle_state != 3)
+		idle_done = pcm_done;
+}
+
+/*
  * The boot script (/var/local/adspd.boot, from the com.sweet.adspd job): serve's commands, one per line, run
  * once the ADSP is up, plus `sleep SECS` (the ADSP keeps being serviced) and `exec PROGRAM ARGS...` (waited
  * for, e.g. tfa init once AFE has the I2S clock running). '#' starts a comment.
@@ -1923,6 +1997,7 @@ static int serve(void)
 		edge_poll(20);
 		smp2p_service();
 		listener_service();
+		idle_stop_service();
 		ssize_t n = read(fd, buf + have, sizeof(buf) - 1 - have);
 		if (n > 0)
 			have += (size_t)n;
@@ -1983,6 +2058,8 @@ int main(int argc, char **argv)
 		edge_idle_ms = (unsigned)atoi(getenv("ADSPD_IDLE_MS"));
 	if (getenv("ADSPD_FAST_MS"))
 		edge_fast_ms = (unsigned)atoi(getenv("ADSPD_FAST_MS"));
+	if (getenv("ADSPD_IDLE_STOP_S"))
+		idle_stop_ms = 1000u * (unsigned)atoi(getenv("ADSPD_IDLE_STOP_S"));
 	if (!strcmp(argv[1], "smp2p")) {
 		smem_init();
 		smp2p_show();
