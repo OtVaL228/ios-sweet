@@ -1,0 +1,179 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 9195709af..ada2f1543 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -38,6 +38,8 @@ extern uint32_t sweet_irq_counts[1024];                 /* osfmk/arm64/sleh.c */
+ extern uint32_t sweet_pop_why[9];                       /* osfmk/arm/arm_timer.c, 0169 */
+ extern int sweet_kernel_top(char *out, size_t size);
+ extern int sweet_timer_top(char *out, size_t size);    /* osfmk/kern/timer_call.c */
++extern void sweet_gpu_boost(uint64_t until);           /* bsd/dev/sweet_gpu.c, 0172 */
++extern uint32_t sweet_gpu_level, sweet_gpu_busy_pct;
+ void sweet_cpufreq_init(void);
+ 
+ #define OSM_SIZE                0x1400u
+@@ -152,6 +154,7 @@ sweet_cpufreq_boost(void)
+ 	if (!was) {
+ 		wakeup(&gov_chan);              /* the top rows now, not at the next period */
+ 	}
++	sweet_gpu_boost(now + add);             /* 0172: the GPU's top level as well */
+ }
+ static uint32_t gov_row[OSM_DOMAINS];
+ static uint64_t gov_sum[OSM_DOMAINS], gov_n;    /* kHz summed per period, periods: the census's averages */
+@@ -267,6 +270,9 @@ sweet_power_line(char *out, size_t size, struct sweet_power_snap *snap)
+ 		PUT(" %s %u/%u", d == 0 ? "A55" : d == 1 ? "A76" : "A76+", row < osm_rows[d] ? osm_khz[d][row] / 1000 : 0,
+ 		    lim / 1000);
+ 	}
++	if (sweet_gpu_level != 0) {
++		PUT(" | GPU level %u busy %u%%", sweet_gpu_level, sweet_gpu_busy_pct);
++	}
+ 	if (gov_n != snap->gov_n) {
+ 		PUT(" | gov avg MHz");
+ 		for (unsigned d = 0; d < OSM_DOMAINS; d++) {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index a25091c1f..f63240431 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -77,6 +77,7 @@ extern void lck_mtx_lock(lck_mtx_t *);
+ extern void lck_mtx_unlock(lck_mtx_t *);
+ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+ static void gpu_ddr_vote(void);
++static void gpu_gov_start(void);
+ void sweet_gpu_probe(void);
+ 
+ #define GCC_PA            0x00100000u
+@@ -2624,6 +2625,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 	    gpu_stage >= 11) {
+ 		gpu_backend_start();
+ 		gpu_ddr_vote();
++		gpu_gov_start();        /* 0172 */
+ 	}
+ out:
+ 	(void)thread_terminate(current_thread());
+@@ -2653,6 +2655,127 @@ gpu_ddr_vote(void)
+ 	}
+ }
+ 
++/*
++ * 0172: the GPU clock by load (boot-arg sweetgpugov, default 1; 0 keeps 0147's fixed level). The busy share comes from
++ * the GMU's power counter 0, set up as Linux's a6xx_gmu_fw_start() does (GPU_GMU_AO_GPU_CX_BUSY_MASK 0xff000000,
++ * countable 0x20 in GMU_CX_GMU_POWER_COUNTER_SELECT_0, ENABLE 1) and read as a6xx_gpu_busy() does (XOCLK_0, 19.2
++ * MHz ticks while busy). Every sweetgpugovms (50) ms: the next level is the lowest of the perf table (1..5:
++ * 257/345/427/499/585 MHz) at or above 1.25 x the current clock x the busy share; 85 % busy or more takes 5; down
++ * after 4 periods. Voted as stage 6 does (HFI GX_BW_PERF_VOTE, Linux a6xx_hfi_set_freq()). A touch (0171's
++ * boost, sweet_gpu_boost()) takes level 5 until the boost ends. Registers: freedreno a6xx_gmu.xml.
++ * 2026-11-28, idle, screen on: level 1, 0-5 % busy, 548-571 mA (564-580 at a fixed 585 MHz); swipes as before.
++ * DDR left at the boot's vote (sweetddr=0) saved another 10-15 mA idle but video lagged (GPU 99 % at level 5):
++ * 0147's DDR vote stays.
++ */
++extern int hz;
++static const uint32_t gpu_level_mhz[6] = { 0, 257, 345, 427, 499, 585 };
++uint32_t sweet_gpu_level, sweet_gpu_busy_pct;   /* for the census (bsd/dev/sweet_cpufreq.c) */
++static uint32_t gpu_gov_ms = 50;
++static uint64_t gpu_boost_until;
++static vm_offset_t gpu_gov_gmu;
++static int gpu_gov_chan;
++
++void sweet_gpu_boost(uint64_t until);
++void
++sweet_gpu_boost(uint64_t until)
++{
++	if (gpu_gov_gmu == 0) {
++		return;
++	}
++	bool was = mach_absolute_time() < gpu_boost_until;
++	gpu_boost_until = until;
++	if (!was) {
++		wakeup(&gpu_gov_chan);
++	}
++}
++
++static uint64_t
++gpu_busy_xo(vm_offset_t gmu)
++{
++	uint32_t hi, lo;
++	do {
++		hi = rd(gmu, GMU_R(0x5045));
++		lo = rd(gmu, GMU_R(0x5044));
++	} while (rd(gmu, GMU_R(0x5045)) != hi);
++	return ((uint64_t)hi << 32) | lo;
++}
++
++static void
++gpu_gov_vote(uint32_t level)
++{
++	uint32_t vote[4] = {0, 1, level, 0};
++	if (hfi_send(gpu_gov_gmu, 30, vote, 4, NULL) == 0) {
++		sweet_gpu_level = level;
++	}
++}
++
++static void
++gpu_gov_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	vm_offset_t gmu = gpu_gov_gmu;
++	uint64_t last_busy = gpu_busy_xo(gmu), last_at = mach_absolute_time();
++	uint32_t low = 0;
++	for (;;) {
++		(void)tsleep(&gpu_gov_chan, PZERO, "sweetgpugov", (int)((gpu_gov_ms * (uint32_t)hz + 999) / 1000));
++		uint64_t now = mach_absolute_time(), busy = gpu_busy_xo(gmu), ns = 0;
++		absolutetime_to_nanoseconds(now - last_at, &ns);
++		uint64_t xo = (ns * 192) / 10000, db = busy - last_busy;
++		uint32_t pct = xo == 0 ? 0 : (uint32_t)(db >= xo ? 100 : (db * 100) / xo);
++		last_busy = busy;
++		last_at = now;
++		sweet_gpu_busy_pct = pct;
++		uint32_t cur = sweet_gpu_level, want = 5;
++		if (now >= gpu_boost_until && pct < 85) {
++			uint32_t target = (gpu_level_mhz[cur] * pct * 125) / 10000;
++			for (want = 1; want < 5 && gpu_level_mhz[want] < target; want++) {
++			}
++		}
++		if (want > cur) {
++			gpu_gov_vote(want);
++			low = 0;
++		} else if (want < cur) {
++			if (++low >= 4) {
++				gpu_gov_vote(want);
++				low = 0;
++			}
++		} else {
++			low = 0;
++		}
++	}
++}
++
++static void
++gpu_gov_start(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("sweetgpugov", &on, sizeof(on));
++	(void)PE_parse_boot_argn("sweetgpugovms", &gpu_gov_ms, sizeof(gpu_gov_ms));
++	if (!on || gpu_gov_ms == 0) {
++		return;
++	}
++	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
++	if (!gmu) {
++		return;
++	}
++	gpu_checkpoint("governor: GMU power counter 0 setup");
++	wr(gmu, GMU_R(0x930e), 0xff000000u);              /* GPU_GMU_AO_GPU_CX_BUSY_MASK */
++	wr(gmu, GMU_R(0x5041), (rd(gmu, GMU_R(0x5041)) & ~0xffu) | 0x20u); /* POWER_COUNTER_SELECT_0: GPU busy */
++	wr(gmu, GMU_R(0x5040), 1);                        /* POWER_COUNTER_ENABLE */
++	uint64_t a = gpu_busy_xo(gmu);
++	gpu_wait_ms(100);
++	uint64_t b = gpu_busy_xo(gmu);
++	uint32_t level = 5;
++	(void)PE_parse_boot_argn("sweetgpufreq", &level, sizeof(level));
++	sweet_gpu_level = level >= 1 && level <= 5 ? level : 5;
++	gpu_gov_gmu = gmu;
++	printf("SWEET GPU: governor every %u ms from level %u; busy counter %llu -> %llu in 100 ms\n", gpu_gov_ms,
++	    sweet_gpu_level, a, b);
++	thread_t thread;
++	if (kernel_thread_start(gpu_gov_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ void
+ sweet_gpu_probe(void)
+ {

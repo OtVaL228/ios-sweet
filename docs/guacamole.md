@@ -530,8 +530,14 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   none near 90 %, the A76s averaged 1607/1053 MHz): a touch report puts all domains on their top row until
   200 ms (sweetgovboost) after the last. Idle, screen on, off the charger, same kernel and daemons: 564-580 mA
   at 3.67 V (A55 avg 560-725 MHz, A76 731, A76+ 825) vs 648-721 mA at 3.64 V with sweetcpufreq=2.
-- Next: GPU clock by load (0147 holds 585 MHz, GX always on), the panel really off when locked (0079 draws
-  black), brightness.
+- 0172, GPU governor (default on, sweetgpugov=0 off): GMU power counter 0 counts GPU busy (Linux
+  a6xx_gmu_fw_start/a6xx_gpu_busy); every 50 ms the lowest perf level at or above 1.25 x clock x busy, 85 %
+  takes level 5, down after 4 periods; HFI GX_BW_PERF_VOTE as stage 6; 0171's touch boost takes level 5. Idle:
+  level 1, 0-5 % busy, 548-571 mA at 3.60 V (564-580 at a fixed 585 MHz); swipes fine.
+- DDR: sweetddr=0 (the boot's vote instead of 0147's MC0/SH0 at the top) was 540-559 mA idle, within noise,
+  and video lagged (GPU 99-100 % at level 5, memory-bound): 0147's vote stays.
+- What is left idle (~550 mA, ~2 W, screen on) is mostly the panel: nothing sets its brightness (the boot's),
+  and locked it only shows black (0079) with the panel, DSI and MDSS running.
 
 ## Files app
 
