@@ -1,0 +1,100 @@
+diff --git a/bsd/dev/sweet_dsi.c b/bsd/dev/sweet_dsi.c
+index c7f31ceb9..9e7ff4485 100644
+--- a/bsd/dev/sweet_dsi.c
++++ b/bsd/dev/sweet_dsi.c
+@@ -44,9 +44,11 @@ void sweet_dsi_init(void);
+ #define MDSS_SIZE       0x84208u
+ #define SMMU_PA         0x15000000ull
+ #define SMMU_SIZE       0x100000u
++#define DSI_INTF1       0x6b800u                /* in MDSS */
++#define DSI_INTF_AR     0x2b4u                  /* INTF_TEAR_AUTOREFRESH_CONFIG */
+ #define DSI_PKT_PA      (0x9c000000ull + 0x2400000ull - 0x1000ull)  /* the splash region's last page */
+ 
+-static vm_offset_t dsi0, dsi_pkt;
++static vm_offset_t dsi0, dsi_pkt, dsi_mdss;
+ static lck_mtx_t *dsi_lock;
+ static int dsi_bright = -1, dsi_power = 1;
+ 
+@@ -98,6 +100,11 @@ dsi_dump_mdss(void)
+ 		DUMP("pp%u: te_en %#x sync_cfg %#x autorefresh %#x int_count %#x\n", i, rd(b, pp[i] + 0x0),
+ 		    rd(b, pp[i] + 0x4), rd(b, pp[i] + 0x30), rd(b, pp[i] + 0x24));
+ 	}
++	/* 0177: INTF1 (DT sde-intf-off 0x6b800; Linux dpu_hw_intf.c's INTF_TEAR_* registers) */
++	const uint32_t i1 = DSI_INTF1;
++	DUMP("intf1: en %#x config %#x frames %u line %u status %#x tear: sel %#x en %#x sync %#x height %#x "
++	    "autorefresh %#x\n", rd(b, i1 + 0x0), rd(b, i1 + 0x4), rd(b, i1 + 0xac), rd(b, i1 + 0xb0), rd(b, i1 + 0x26c),
++	    rd(b, i1 + 0x280), rd(b, i1 + 0x284), rd(b, i1 + 0x288), rd(b, i1 + 0x28c), rd(b, i1 + 0x2b4));
+ }
+ 
+ static void
+@@ -270,6 +277,62 @@ sysctl_sweetdsi_power SYSCTL_HANDLER_ARGS
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, sweetdsi_bright, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi_bright,
+     "I", "SWEET panel brightness 0..1023, -1 unknown (0173)");
++/*
++ * 0177: the display controller's autorefresh (INTF1 INTF_TEAR_AUTOREFRESH_CONFIG, bit 31 enable, frame count in
++ * 15:0): with it on, MDSS fetches the 18 MB splash frame and sends it over DSI at ~60 Hz whatever is on it, even
++ * with the panel asleep. kern.sweetdsi_ar: 0 saves the value and writes 0; 1 writes the saved value back. Also
++ * how many frames INTF1 sent (kern.sweetdsi frames), to see it stop.
++ */
++static uint32_t dsi_ar_saved;
++static int dsi_ar_on = 1;
++
++int sweet_dsi_autorefresh(int on);
++int
++sweet_dsi_autorefresh(int on)
++{
++	if (dsi_mdss == 0) {
++		return ENXIO;
++	}
++	uint32_t now = rd(dsi_mdss, DSI_INTF1 + DSI_INTF_AR);
++	if (!on && dsi_ar_on) {
++		dsi_ar_saved = now;
++		wr(dsi_mdss, DSI_INTF1 + DSI_INTF_AR, 0);
++		dsi_ar_on = 0;
++	} else if (on && !dsi_ar_on) {
++		wr(dsi_mdss, DSI_INTF1 + DSI_INTF_AR, dsi_ar_saved);
++		dsi_ar_on = 1;
++	}
++	printf("SWEET DSI: autorefresh %s (was %#x, saved %#x, frames %u)\n", on ? "on" : "off", now, dsi_ar_saved,
++	    rd(dsi_mdss, DSI_INTF1 + 0xac));
++	return 0;
++}
++
++static int
++sysctl_sweetdsi_ar SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = dsi_ar_on, changed = 0;
++	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (e == 0 && changed) {
++		e = sweet_dsi_autorefresh(v != 0);
++	}
++	return e;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetdsi_ar, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi_ar, "I",
++    "SWEET display autorefresh on/off (0177)");
++
++static int
++sysctl_sweetdsi_frames SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = dsi_mdss ? (int)rd(dsi_mdss, DSI_INTF1 + 0xac) : -1;
++	return SYSCTL_OUT(req, &v, sizeof(v));
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetdsi_frames, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi_frames,
++    "I", "SWEET INTF1 frame count (0177)");
++
+ SYSCTL_PROC(_kern, OID_AUTO, sweetdsi_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweetdsi_power,
+     "I", "SWEET panel on/off (0173)");
+ 
+@@ -308,6 +371,7 @@ sweet_dsi_init(void)
+ 		dsi_lock = lck_mtx_alloc_init(lck_grp_alloc_init("sweet_dsi", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
+ 		dsi0 = ml_io_map(DSI0_PA, DSI_SIZE);
+ 		dsi_pkt = ml_io_map(DSI_PKT_PA, 0x1000);
++		dsi_mdss = ml_io_map(MDSS_PA, MDSS_SIZE);
+ 		printf("SWEET DSI: stage 2: DCS through the command DMA from %#llx\n", DSI_PKT_PA);
+ 	}
+ }

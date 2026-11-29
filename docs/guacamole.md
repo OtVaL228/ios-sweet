@@ -571,6 +571,12 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   most (lost interrupt, mask reset by a recovery), only once a first interrupt has come; before, 64 x delay(20),
   which spin since 0170. sweetgpuirq=0 off; sysctl kern.sweetgpuirq counts. Scrolling: backboardd 155 % -> 50 %
   CPU, SpringBoard 41 -> 27 %, A55s 56-63 % -> 8-21 % busy; ~72 interrupts/s; just as smooth.
+- 0177, MDSS autorefresh: ABL leaves INTF1 (MDSS + 0x6b800) with tear check on and INTF_TEAR_AUTOREFRESH_CONFIG
+  0x80000001 (the controller refetches the splash frame every TE, ~60 Hz); the pingpongs' are 0. kern.sweetdsi_ar
+  0/1 turns it off and back on safely (the screen resumes). Locked with the panel asleep: floor ~260 mA either way,
+  medians within noise: not a power sink, left on. INTF_FRAME_COUNT stays 0 in command mode.
+- Not tried: hardware scaling (coreycusick/ios-guacamole's QSEED3): our logical 1125x2436 is only x1.28 from the
+  panel (theirs 828x1792), odd width split over two VIG pipes; a few mA at best. No tearing seen here.
 
 ## Files app
 
