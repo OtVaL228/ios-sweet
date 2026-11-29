@@ -565,6 +565,12 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   the PS params as ath10k does for a STA vdev (RX_WAKE_POLICY 0, TX_WAKE_THRESHOLD 0, PSPOLL_COUNT 0,
   INACTIVITY_TIME WLAND_PS_MS=200; WMI 0x9002, TLV 0x6d) and STA_POWERSAVE_MODE 1 (WLAND_PS=0 off). Locked, no
   SSH traffic: floor ~240-265 mA with wake-ups to 350-420 (was 288-395 with PS off).
+- 0176, GPU fence interrupt (after coreycusick/ios-guacamole's fence IRQ, MIT): RBBM_INT_0_MASK bit 20
+  (CP_CACHE_FLUSH_TS) and SPI 300 (INTID 332, DT kgsl_3d0_irq) on, routed to the boot CPU; sleh_irq hands it to
+  sweet_gpu_irq, which clears RBBM_INT_0_STATUS and wakes the fence waiters. A waiter sleeps until then, 2 ms at
+  most (lost interrupt, mask reset by a recovery), only once a first interrupt has come; before, 64 x delay(20),
+  which spin since 0170. sweetgpuirq=0 off; sysctl kern.sweetgpuirq counts. Scrolling: backboardd 155 % -> 50 %
+  CPU, SpringBoard 41 -> 27 %, A55s 56-63 % -> 8-21 % busy; ~72 interrupts/s; just as smooth.
 
 ## Files app
 
