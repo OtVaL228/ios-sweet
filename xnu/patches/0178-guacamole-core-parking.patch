@@ -1,0 +1,286 @@
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index abf7ec782..246dbfb52 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -634,6 +634,21 @@ cpu_signal_handler_internal(boolean_t disable_signal)
+ 	}
+ }
+ 
++#if defined(SWEET)
++/*
++ * 0178: on the CPU going offline, just before PSCI CPU_OFF (SweetCPU::quiesceCPU): cpu_exit_wait() below, on
++ * the CPU that asked, waits for this token. Without USE_APPLEARMSMP cpu_sleep() never sets it (park1: the
++ * caller spun in cpu_exit_wait for good while cpu 7 was already off).
++ */
++void sweet_cpu_mark_off(void);
++void
++sweet_cpu_mark_off(void)
++{
++	getCpuDatap()->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
++	__builtin_arm_dsb(DSB_SY);
++}
++#endif /* SWEET */
++
+ void
+ cpu_exit_wait(int cpu_id)
+ {
+@@ -875,6 +890,21 @@ ml_cpu_can_exit(__unused int cpu_id, processor_reason_t reason)
+ 	if (CpuDataEntries[cpu_id].cpu_data_vaddr != &BootCpuData) {
+ 		return true;
+ 	}
++#elif defined(SWEET)
++	/*
++	 * 0178: core parking. Any CPU but the boot one may go offline (PSCI CPU_OFF in SweetCPU::quiesceCPU): its
++	 * timers move to the boot CPU (ml_cpu_down), and every SPI is routed there. Boot-arg sweetpark=0: never.
++	 */
++	(void)reason;
++	static int sweet_park = -1;
++	if (sweet_park < 0) {
++		int on = 1;
++		(void)PE_parse_boot_argn("sweetpark", &on, sizeof(on));
++		sweet_park = on ? 1 : 0;
++	}
++	if (sweet_park && CpuDataEntries[cpu_id].cpu_data_vaddr != &BootCpuData) {
++		return true;
++	}
+ #else
+ 	(void)reason;
+ #endif
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index ad339eba2..12ad0a514 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -2,6 +2,11 @@
+  * A55 SMP bring-up for sweet using XNU's legacy IOCPU interface and PSCI.
+  * The architected timer and SGI1 already enter through pe_fiq/sleh_irq.
+  * CPU_OFF, suspend and the A76 cores still require separate platform work.
++ *
++ * 0178: core parking. processor_exit() takes a CPU offline through cpu_sleep() -> quiesceCPU(), which turns
++ * the CPU off with PSCI CPU_OFF; processor_start() brings it back with CPU_ON (once AFFINITY_INFO says it is
++ * off), through sweet_secondary_entry -> start_cpu -> arm_init_cpu (pe_init_fiq sets the GIC CPU interface up
++ * again) -> initCPU(false). sysctl kern.sweetpark (bsd/dev/sweet_cpufreq.c) takes a mask of CPUs to park.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -20,6 +25,7 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++extern "C" void sweet_cpu_mark_off(void);      /* osfmk/arm/cpu_common.c, 0178 */
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -39,6 +45,20 @@ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+ 	return (int32_t)x0;
+ }
+ 
++/* PSCI 0.2+: CPU_OFF (does not return), AFFINITY_INFO (0 on, 1 off, 2 on pending) */
++static int32_t
++sweet_psci_call(uint64_t fn, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
+ class SweetCPU : public IOCPU {
+ 	OSDeclareDefaultStructors(SweetCPU);
+ 	const OSSymbol *cpuName = NULL;
+@@ -199,7 +219,10 @@ void
+ SweetCPU::initCPU(bool boot)
+ {
+ 	if (!boot) {
+-		panic("SWEET CPU: cpu=%u resume is not implemented", getCPUNumber());
++		/* 0178: back from CPU_OFF (core parking); pe_init_fiq already set the GIC CPU interface up */
++		setCPUState(kIOCPUStateRunning);
++		kprintf("SWEET CPU: cpu=%u back online\n", getCPUNumber());
++		return;
+ 	}
+ 	assert(cpu_number() == (int)getCPUNumber());
+ 
+@@ -244,11 +267,23 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+ 	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
+ 	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
+-	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
+-	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
++	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0) {
+ 		panic("SWEET CPU: cpu=%u unsupported restart", getCPUNumber());
+ 	}
+ 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
++	if (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
++		/* 0178: a restart after CPU_OFF: the CPU has to be off for CPU_ON (AFFINITY_INFO, level 0) */
++		int32_t st = -1;
++		for (unsigned i = 0; i < 1000 && (st = sweet_psci_call(0xC4000004ULL, cpu->phys_id, 0)) != 1; i++) {
++			IODelay(100);
++		}
++		int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++		kprintf("SWEET CPU: cpu=%u restart: AFFINITY_INFO %d, CPU_ON rc=%d\n", getCPUNumber(), st, rc);
++		if (rc != 0) {
++			panic("SWEET CPU: cpu=%u restart: PSCI CPU_ON rc=%d (AFFINITY_INFO %d)", getCPUNumber(), rc, st);
++		}
++		return KERN_SUCCESS;
++	}
+ 	IOLog("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
+ 	__builtin_arm_dsb(DSB_SY);
+@@ -264,7 +299,13 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ void
+ SweetCPU::quiesceCPU(void)
+ {
+-	panic("SWEET CPU: CPU quiesce is not implemented");
++	/* 0178: on the CPU going offline, from cpu_sleep() (caches already cleaned): no more interrupts, CPU_OFF */
++	setCPUState(kIOCPUStateStopped);
++	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
++	__builtin_arm_isb(ISB_SY);
++	sweet_cpu_mark_off();           /* cpu_exit_wait() on the asking CPU waits for this */
++	int32_t rc = sweet_psci_call(0x84000002ULL, 0, 0);
++	panic("SWEET CPU: cpu=%u PSCI CPU_OFF returned %d", getCPUNumber(), rc);
+ }
+ 
+ void
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index f25dc9d2a..69b1b5aea 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5074,6 +5074,32 @@ sweet_check_idle_hint(processor_set_t pset, processor_t hint, thread_t thread)
+ 	return pref ? processor_array[lsb_first(pref)] : hint;
+ }
+ 
++/* 0178: park (online = 0) or unpark a CPU: processor_exit / processor_start, from a thread that may block */
++kern_return_t sweet_cpu_set_online(int cpu, int online);
++kern_return_t
++sweet_cpu_set_online(int cpu, int online)
++{
++	if (cpu <= 0 || cpu >= MAX_SCHED_CPUS || processor_array[cpu] == PROCESSOR_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	return online ? processor_start_reason(processor_array[cpu], REASON_SYSTEM, 0) :
++	       processor_exit_reason(processor_array[cpu], REASON_SYSTEM, 0);
++}
++
++/* 0178: which CPUs are offline, as a mask */
++uint32_t sweet_cpu_offline_mask(void);
++uint32_t
++sweet_cpu_offline_mask(void)
++{
++	uint32_t m = 0;
++	for (int c = 0; c < MAX_SCHED_CPUS && c < 32; c++) {
++		if (processor_array[c] != PROCESSOR_NULL && processor_array[c]->state == PROCESSOR_OFF_LINE) {
++			m |= 1u << c;
++		}
++	}
++	return m;
++}
++
+ /* 0168: a CPU's idle time so far (Mach time), for bsd/dev/sweet_cpufreq.c's load figures; 0 for no such CPU */
+ uint64_t sweet_cpu_idle_mach(int cpu);
+ uint64_t
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index ada2f1543..070c09ade 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -38,6 +38,8 @@ extern uint32_t sweet_irq_counts[1024];                 /* osfmk/arm64/sleh.c */
+ extern uint32_t sweet_pop_why[9];                       /* osfmk/arm/arm_timer.c, 0169 */
+ extern int sweet_kernel_top(char *out, size_t size);
+ extern int sweet_timer_top(char *out, size_t size);    /* osfmk/kern/timer_call.c */
++extern kern_return_t sweet_cpu_set_online(int cpu, int online); /* osfmk/kern/sched_prim.c, 0178 */
++extern uint32_t sweet_cpu_offline_mask(void);
+ extern void sweet_gpu_boost(uint64_t until);           /* bsd/dev/sweet_gpu.c, 0172 */
+ extern uint32_t sweet_gpu_level, sweet_gpu_busy_pct;
+ void sweet_cpufreq_init(void);
+@@ -378,6 +380,46 @@ sysctl_sweetpower SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern, OID_AUTO, sweetpower, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sweetpower, "A",
+     "SWEET power figures (0168)");
+ 
++/*
++ * 0178: core parking by hand. Writing a mask takes those CPUs offline (PSCI CPU_OFF) and brings the others back;
++ * cpu 0 always stays. Reading gives the CPUs offline now.
++ */
++int sweet_cpu_park_mask(uint32_t want);
++int
++sweet_cpu_park_mask(uint32_t want)
++{
++	int err = 0;
++	want &= ~1u;
++	for (int c = 1; c < SWEET_CPUS; c++) {
++		uint32_t now = sweet_cpu_offline_mask();
++		bool off = (want >> c) & 1, is_off = (now >> c) & 1;
++		if (off != is_off) {
++			kern_return_t kr = sweet_cpu_set_online(c, !off);
++			if (kr != KERN_SUCCESS) {
++				printf("SWEET CPU: cpu %d %s: %d\n", c, off ? "park" : "unpark", kr);
++				err = EIO;
++			}
++		}
++	}
++	printf("SWEET CPU: parked %#x (asked %#x)\n", sweet_cpu_offline_mask(), want);
++	return err;
++}
++
++static int
++sysctl_sweetpark SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = (int)sweet_cpu_offline_mask(), changed = 0;
++	int e = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (e == 0 && changed) {
++		e = sweet_cpu_park_mask((uint32_t)v);
++	}
++	return e;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetpark, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweetpark, "I",
++    "SWEET CPUs parked (offline) mask (0178)");
++
+ /* The busiest kernel_task threads since the last read (osfmk/kern/sched_prim.c) */
+ static int
+ sysctl_sweetktop SYSCTL_HANDLER_ARGS
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5f7001b59..27b678c4d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -79,11 +79,28 @@ static struct {
+ extern "C" int sweet_dsi_panel(int on);
+ static thread_call_t sweet_fb_panel_call;
+ static int sweet_fb_panel = -1;
++/*
++ * 0178: with the display off the CPUs of sweetparkoff (default 0xf0, the A76s) go offline (core parking,
++ * bsd/dev/sweet_cpufreq.c), after the panel sleeps; on, they come back before it wakes. 2026-11-29, locked:
++ * ~264 mA with the A76s parked against ~378 with all eight (either order). sweetparkoff=0: no parking.
++ */
++extern "C" int sweet_cpu_park_mask(uint32_t want);
++static uint32_t sweet_fb_park_mask;
+ 
+ static void
+ sweet_fb_panel_fn(thread_call_param_t, thread_call_param_t on)
+ {
+-	(void)sweet_dsi_panel(on != NULL);
++	if (on != NULL) {
++		if (sweet_fb_park_mask) {
++			(void)sweet_cpu_park_mask(0);
++		}
++		(void)sweet_dsi_panel(1);
++	} else {
++		(void)sweet_dsi_panel(0);
++		if (sweet_fb_park_mask) {
++			(void)sweet_cpu_park_mask(sweet_fb_park_mask);
++		}
++	}
+ }
+ 
+ static void
+@@ -93,6 +110,8 @@ sweet_fb_panel_power(bool on)
+ 		uint32_t v = 1;
+ 		PE_parse_boot_argn("sweetfbpanel", &v, sizeof(v));
+ 		sweet_fb_panel = v ? 1 : 0;
++		sweet_fb_park_mask = 0xf0;
++		PE_parse_boot_argn("sweetparkoff", &sweet_fb_park_mask, sizeof(sweet_fb_park_mask));
+ 		if (sweet_fb_panel) {
+ 			sweet_fb_panel_call = thread_call_allocate(sweet_fb_panel_fn, NULL);
+ 		}

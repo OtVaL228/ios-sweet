@@ -33,6 +33,7 @@ as coming from a device tree (DT) or Linux.
 | Bluetooth audio (A2DP) | works: AAC to headphones, volume (userland/audio SweetCodec "Codec" + "Hawking", btd at 3.2 Mbaud; see Bluetooth) |
 | Speaker audio | works: iOS -> SweetCodec ring -> adspd -> ADSP ASM/ADM/AFE -> TFA9874, started at boot (com.sweet.adspd; see Audio) |
 | CPU frequency | governor + touch boost (0171, sweetcpufreq=4): idle 564-580 mA vs 648-721 with sweetcpufreq=2 |
+| CPU parking | the A76s go offline (PSCI CPU_OFF) with the display off, back on with it (0178): locked ~264 vs ~378 mA |
 | Display power | panel sleeps when iOS turns the display off (0173/0174, sweetdsi=2): locked ~318 mA with adspd's idle stop (was ~590); brightness slider works (0175) |
 | Idle power | interrupt storm fixed (0170 + idle backoff in btd/adspd/wland): ~2.1k timer pops/s, A55s 4-9% busy idle (were 37.7k, 19-37%); see Power |
 
@@ -575,6 +576,17 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   0x80000001 (the controller refetches the splash frame every TE, ~60 Hz); the pingpongs' are 0. kern.sweetdsi_ar
   0/1 turns it off and back on safely (the screen resumes). Locked with the panel asleep: floor ~260 mA either way,
   medians within noise: not a power sink, left on. INTF_FRAME_COUNT stays 0 in command mode.
+- CPU deep idle (recon): the DT's qcom,lpm-levels give CPU rail-pc (PSCI mode 4, is-reset, entry/exit/residency
+  A55 355/909/3934 us, A76 241/1461/4488) and cluster llcc-off (0xc24, notify-rpm); rail-pc needs a broadcast
+  timer (qcom,use-broadcast-timer). XNU's resume_idle_cpu path already fits sweet_secondary_entry. Not done.
+- 0178, core parking: processor_exit/processor_start through XNU's own offline path (timers move to the boot
+  CPU in ml_cpu_down; every SPI is routed there). ml_cpu_can_exit allows any CPU but the boot one (sweetpark=0
+  never); SweetCPU::quiesceCPU sets cpu_sleep_token (cpu_exit_wait on the asking CPU waits for it: park1 spun
+  there with cpu 7 already off) and calls PSCI CPU_OFF; startCPU waits for AFFINITY_INFO off, then CPU_ON;
+  initCPU(false) only marks the CPU running (pe_init_fiq set the GIC CPU interface up again). sysctl
+  kern.sweetpark: mask to park. Locked, A76s parked ~264 mA vs ~378 with all eight (both orders); cpu0 alone
+  ~315 (one CPU at high clocks). The display-off thread call parks sweetparkoff (0xf0) after the panel sleeps
+  and unparks before it wakes; screen on/off repeated, fine.
 - Not tried: hardware scaling (coreycusick/ios-guacamole's QSEED3): our logical 1125x2436 is only x1.28 from the
   panel (theirs 828x1792), odd width split over two VIG pipes; a few mA at best. No tearing seen here.
 
