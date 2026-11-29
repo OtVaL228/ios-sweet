@@ -1264,6 +1264,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 #define CMD_PEER_ASSOC		0x6005
 #define CMD_MGMT_TX_SEND	0x7008
 #define CMD_STA_PS_MODE		0x9001
+#define CMD_STA_PS_PARAM	0x9002
 #define EV_VDEV_START_RESP	0x5001
 #define EV_PEER_STA_KICKOUT	0x6001
 #define EV_ROAM			0xb001	/* {vdev, reason, rssi}; reason 2 = beacon miss */
@@ -1278,6 +1279,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
 #define TAG_PEER_ASSOC		0x65
 #define TAG_VHT_RATE_SET	0x66
 #define TAG_STA_PS_MODE		0x6c
+#define TAG_STA_PS_PARAM	0x6d
 #define TAG_MGMT_TX		0x1a6
 #define PEER_FLAG_AUTH		0x1
 #define PEER_FLAG_NEED_PTK_4WAY	0x4
@@ -1493,12 +1495,45 @@ static int w_peer_param(uint32_t param, uint32_t value)
 	return wmi_send(CMD_PEER_SET_PARAM, m, sizeof(m));
 }
 
-static int w_ps_off(void)
+static int w_ps_mode(uint32_t on)
 {
 	uint8_t m[12], *p = put_tlv(m, TAG_STA_PS_MODE, 8);
 	p = put32(p, 0);
-	put32(p, 0);
+	put32(p, on);
 	return wmi_send(CMD_STA_PS_MODE, m, sizeof(m));
+}
+
+static int w_ps_off(void)
+{
+	return w_ps_mode(0);
+}
+
+static int w_ps_param(uint32_t param, uint32_t value)
+{
+	uint8_t m[16], *p = put_tlv(m, TAG_STA_PS_PARAM, 12);
+	p = put32(p, 0);
+	p = put32(p, param);
+	put32(p, value);
+	return wmi_send(CMD_STA_PS_PARAM, m, sizeof(m));
+}
+
+/*
+ * Station power save once joined (2026-11-29: the join turned it off and nothing turned it back on, so the
+ * radio listened all the time; locked, the phone drew ~318 mA). As ath10k sets a station vdev up
+ * (ath10k_mac_vif_setup_ps and the STA vdev's PS params): wake on rx (RX_WAKE_POLICY 0), wake to send
+ * (TX_WAKE_THRESHOLD 0 = always), no PS-Poll limit (PSPOLL_COUNT 0), doze after WLAND_PS_MS (200) ms without
+ * traffic (INACTIVITY_TIME), then STA_POWERSAVE_MODE enabled. 10 s after the join, so DHCP is done first.
+ * WLAND_PS=0 leaves it off.
+ */
+static uint64_t s_up_ms;
+static int s_ps_on;
+
+static void w_ps_enable(void)
+{
+	unsigned ms = getenv("WLAND_PS_MS") ? (unsigned)atoi(getenv("WLAND_PS_MS")) : 200;
+	int e = w_ps_param(0, 0) | w_ps_param(1, 0) | w_ps_param(2, 0) | w_ps_param(3, ms) | w_ps_mode(1);
+	s_ps_on = 1;
+	LOG("ps: power save on (doze after %u ms idle)%s", ms, e ? ", a command failed" : "");
 }
 
 static int w_mgmt_tx(const uint8_t *f, uint32_t len)
@@ -1692,6 +1727,8 @@ static void w_join_end(int result)
 		w_teardown();
 	} else {
 		s_state = S_UP;
+		s_up_ms = link_ms();
+		s_ps_on = 0;
 		LOG("*** joined '%.*s' ***", (int)s_ssid_len, s_ssid);
 		w_link(1);
 	}
@@ -1995,6 +2032,8 @@ static void sta_rx_native(const uint8_t *f, uint32_t len)
 static void sta_poll(void)
 {
 	uint64_t now = link_ms();
+	if (s_state == S_UP && !s_ps_on && now > s_up_ms + 10000 && !(getenv("WLAND_PS") && !atoi(getenv("WLAND_PS"))))
+		w_ps_enable();
 	if (s_join_asked && !scanning && scan_started) {
 		s_join_asked = 0;
 		w_teardown();

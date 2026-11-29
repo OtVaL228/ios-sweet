@@ -559,6 +559,12 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   AFE and the stream on silence, the amps after 2 periods, then the ring from where the sound began (it may
   lag 16 periods once). Amps up before the stream played white noise: a pop at every start. Resume takes
   ~200-245 ms, a keyboard click plays that late, not lost. Locked: 312-325 mA.
+- wland: /dev/pmem costs ~3.2 us a 4-byte pread (p99 3.9, no window thrash): its polling is cheap at the A55s'
+  ~350 MHz (tsample's 60 % "in pread" is the sampler stopping threads at syscall exits). The radio instead never
+  dozed: the join turns station power save off and nothing turned it back on. 10 s after a join wland now sets
+  the PS params as ath10k does for a STA vdev (RX_WAKE_POLICY 0, TX_WAKE_THRESHOLD 0, PSPOLL_COUNT 0,
+  INACTIVITY_TIME WLAND_PS_MS=200; WMI 0x9002, TLV 0x6d) and STA_POWERSAVE_MODE 1 (WLAND_PS=0 off). Locked, no
+  SSH traffic: floor ~240-265 mA with wake-ups to 350-420 (was 288-395 with PS off).
 
 ## Files app
 
