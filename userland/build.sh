@@ -28,7 +28,7 @@ build sweet-fs fsutil/sweet-fs.c -framework CoreFoundation
 build hfsgrow fsutil/hfsgrow.c
 # Wi-Fi: ios-flame's wland (userland/wland/README.md): modem + WLFW + WCN3990 radio from userland over /dev/pmem
 (cd wland && $CC -Wno-unused-parameter -o ../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
-	tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c) && codesign -f -s - out/wland && echo out/wland
+	tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c gnss.c) && codesign -f -s - out/wland && echo out/wland
 # from ios-flame (userland/flame/README.md): LaunchServices registration, unified log stream
 build lsreg flame/lsreg.m -fobjc-arc -framework Foundation -framework MobileCoreServices
 codesign -f -s - --entitlements flame/lsreg-ents.plist out/lsreg
@@ -56,3 +56,6 @@ if [ -f $MESA/out/libOSMesa.8.dylib ]; then
 else
 	echo "skipped osmesa-triangle: run userland/mesa/mk-mesa.sh"
 fi
+# GPS: the modem's GNSS fixes (wland gnss.c -> /var/local/gnss.fix) into locationd's simulation interface
+build sweet-gnssfeed jb/sweet-gnssfeed.m -fobjc-arc -framework Foundation -framework CoreLocation
+codesign -f -s - --entitlements jb/simloc-ents.plist out/sweet-gnssfeed

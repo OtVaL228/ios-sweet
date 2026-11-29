@@ -33,6 +33,7 @@ as coming from a device tree (DT) or Linux.
 | Bluetooth audio (A2DP) | works: AAC to headphones, volume (userland/audio SweetCodec "Codec" + "Hawking", btd at 3.2 Mbaud; see Bluetooth) |
 | Speaker audio | works: iOS -> SweetCodec ring -> adspd -> ADSP ASM/ADM/AFE -> TFA9874, started at boot (com.sweet.adspd; see Audio) |
 | CPU frequency | governor + touch boost (0171, sweetcpufreq=4): idle 564-580 mA vs 648-721 with sweetcpufreq=2 |
+| GPS | modem GNSS (QMI LOC) -> locationd (gnss.c + sweet-gnssfeed from ios-guacamole; engine lock unlock=all; Location Services via jb/locon); Maps finds the position, its map renders blank |
 | CPU parking | the A76s go offline (PSCI CPU_OFF) with the display off, back on with it (0178): locked ~264 vs ~378 mA |
 | Display power | panel sleeps when iOS turns the display off (0173/0174, sweetdsi=2): locked ~318 mA with adspd's idle stop (was ~590); brightness slider works (0175) |
 | Idle power | interrupt storm fixed (0170 + idle backoff in btd/adspd/wland): ~2.1k timer pops/s, A55s 4-9% busy idle (were 37.7k, 19-37%); see Power |
@@ -589,6 +590,28 @@ sweetstat.c: read once to prime, again after the interval; the `sysctl` tool ask
   and unparks before it wakes; screen on/off repeated, fine.
 - Not tried: hardware scaling (coreycusick/ios-guacamole's QSEED3): our logical 1125x2436 is only x1.28 from the
   panel (theirs 828x1792), odd width split over two VIG pipes; a few mA at best. No tearing seen here.
+
+## GPS (2026-11-29)
+
+From coreycusick/ios-guacamole (branch ios27, MIT, Corey Cusick): userland/wland/gnss.c (unchanged) and
+userland/jb/sweet-gnssfeed.m. Our qmi.h is identical to theirs.
+
+- The modem announces QMI LOC (service 0x10) at 0:4e. wland's LOC client runs while /var/local/gnss.on exists
+  (re-read every 10 s; words interval=MS, unlock, unlock=all) and writes each good fix to /var/local/gnss.fix.
+- The engine was locked: GET_ENGINE_LOCK DD 0x3, DV 0x3 (own sessions and network-initiated); START failed with
+  QMI error 0x2e, session status 7. "unlock" (own sessions only, 0x2) still failed; "unlock=all" (0x0, as the
+  fork found) runs. The originals (dd=0x3 dv=0x3) are in /var/local/gnss.lock-orig; removing the word or the
+  file makes wland write them back. Owner-approved 2026-11-29. This changes a modem setting.
+- Cold start without a SIM or assistance: two session timeouts (status 3, ~4 min each) indoors, then fixes at
+  944 m, 158-470 m near a window. sweet-gnssfeed (job com.sweet.gnssfeed, KeepAlive, /var/local/gnssfeed.out;
+  com.apple.locationd.simulation) feeds each fresh fix to CLSimulationManager; 15 s without one ends the
+  simulation (Wi-Fi location again).
+- Settings has no Location Services row here, and locationd started with it off; apps had no authorization.
+  userland/jb/locon (locon-ents.plist: the locationd entitlements Settings has; com.apple.locationd.preferences
+  alone was not enough): `locon 1` turns Location Services on, `locon auth BUNDLE [4]` authorizes an app
+  (4 while using). Both persist. Weather and Maps (com.apple.weather, com.apple.Maps) authorized: Maps finds the
+  position; its map itself stays blank (VectorKit's Metal rendering, not looked at).
+- Not taken: the fork's cellular stand-in (2714-line kernel diff for xnu-12377: "No SIM", the IMEI; no calls).
 
 ## Files app
 

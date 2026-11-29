@@ -31,6 +31,7 @@ screen (image versions v8-v14 in NOTES.md):
                   gets BT_HCI_TRANSPORT=H4:POSIX:com.sweet.bt, com.apple.BlueTool
                   runs /var/local/bin/bluetoold), com.sweet.adspd (speaker audio:
                   /var/local/bin/adspd serve with ADSPD_BOOT and /var/local/adspd.boot)
+                  com.sweet.gnssfeed (GPS: the modem's fixes from wland into locationd)
                   com.sweet.sshd (the rootless Procursus bootstrap's sshd in
                   /var/jb) and com.sweet.jbinit (/var/jb/etc/rc.d: ElleKit's
                   loader, tweaks; boot-arg sweetnojb=1 skips it), all RunAtLoad,
@@ -123,6 +124,18 @@ NET_JOBS = {
         'POSIXSpawnType': 'Interactive',
         'StandardOutPath': '/var/local/adspd.out',
         'StandardErrorPath': '/var/local/adspd.out',
+    },
+    # GPS (2026-11-29): wland's GNSS client (userland/wland/gnss.c, while /var/local/gnss.on exists) writes the
+    # modem's fixes to /var/local/gnss.fix; sweet-gnssfeed (userland/jb) hands them to locationd's simulation
+    # interface. KeepAlive: it only exits on a signal.
+    '/System/Library/LaunchDaemons/com.sweet.gnssfeed.plist': {
+        'Label': 'com.sweet.gnssfeed',
+        'ProgramArguments': ['/var/local/bin/sweet-gnssfeed'],
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'POSIXSpawnType': 'Interactive',
+        'StandardOutPath': '/var/local/gnssfeed.out',
+        'StandardErrorPath': '/var/local/gnssfeed.out',
     },
     '/System/Library/LaunchDaemons/com.sweet.sshd.plist': {
         'Label': 'com.sweet.sshd',
