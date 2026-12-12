@@ -1,0 +1,44 @@
+# Native Metal on the Adreno 640 (plan, 2026-12-12)
+
+Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridgeMetalFrontend.mm) -> the nmb_* bridge
+(metal2vulkan, Rust) -> Vulkan -> Turnip -> our kernel's NativeAdreno user client (xnu 0144). Project Relish measured
+3-6x less CPU per Metal call without Vulkan in between, and games here are CPU-bound (their Minecraft: GPU 13 % busy).
+
+## Choice: Project Relish's relish-gpu (MIT), not hakios-metal
+
+- relish-gpu (github.com/project-relish/relish-gpu): Metal on Mesa's gallium freedreno a6xx, written for this very GPU
+  (Adreno 640, SM8150), shaders through metal2vulkan's AIR -> SPIR-V -> spirv_to_nir -> ir3. Its `relish-metal` (Rust)
+  implements the same nmb_* interface our frontend already calls (111 of 234 functions, the rest stubs), so it can
+  replace the bridge under an unchanged frontend, per process. Its darwin drm backend speaks NativeAdreno ABI 1 (our
+  0144) and 2. Its Mesa base is 85fda3b, the same commit our Turnip is built from (../metal-work/turnip/mesa).
+  State 2026-12-11 (macOS 27 on hotdogg): M1-M4 pass, M5 render self-tests 27/27, UniXNU frontend on it 6/6.
+- hakios-metal (oosexgang/hakios-xnu-kernel, MIT; running at ios-redfin on iOS 16): writes PM4 itself, but has chip
+  tables for A635/A620 only and its own transport; more to adapt for the A640.
+
+## Steps (the current stack keeps running throughout; each step has its own test)
+
+1. M1 on iOS: relish-gpu's freedreno drm darwin backend + `m1test`, built with our iOS Mesa build
+   (MESA_BUILD=../metal-work/turnip/build-ios, ABI_DIR=userland/turnip). Phone: CP_MEM_WRITE of 16 words, PASS.
+2. M2/M3 on iOS: gallium freedreno (FD640) on that backend for iOS arm64; `relish-m2test` (NIR compute) and m3run
+   (metal2vulkan kernels).
+3. relish-metal + librelish_nmb.dylib for iOS arm64 (their build is arm64e for macOS's WindowServer; iOS apps and our
+   bundle are arm64, so no PAC trampolines). `relish-mtlnative`: our frontend linked to it, 6/6.
+4. Per-process switch in SweetMetal2: a list file like mtl2-clients (e.g. /var/local/relish-metal-clients) chooses
+   librelish_nmb or the metal2vulkan bridge; backboardd stays on the bridge until the end.
+5. A game on it (Minecraft, today black on the bridge: 0 draws a frame, no pipelines made), then fill the stubbed nmb_*
+   the games need, then measure against the bridge (frame rate, CPU per command buffer).
+
+## Log
+
+- 2026-12-12: relish-gpu cloned to ../metal-work/relish-gpu (b995450). Its build-m1.sh is stale (darwin_device.c needs
+  patch 0013's fd_device_funcs.bo_from_user_memory), so straight to M2, which makes a private Mesa copy with all its
+  patches. iOS build:
+  `MESA_SRC=../metal-work/turnip/mesa MESON=../metal-work/turnip/venv/bin/meson CROSS=../metal-work/turnip/ios16.cross
+  ABI_DIR=$PWD/userland/turnip TOOLS=/opt/homebrew/opt/bison/bin TARGETS=relish-m2test sh build-m2.sh` (in relish-gpu).
+  Phone: `relish-m2test`: "screen FD640 / freedreno", NIR compute 4096/4096 in 10.4 ms, PASS. So gallium freedreno and
+  the darwin backend work on iOS 16 with our kernel's NativeAdreno ABI 1, beside the running Turnip stack.
+
+## Licences
+
+relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
+LGPL-3.0-or-later: fine in userland, the linked driver is then LGPL-3.0. Nothing of it goes into the kernel.
