@@ -102,9 +102,10 @@ as coming from a device tree (DT) or Linux.
 
 ## GPU (Adreno 640, chip id 0x06040001, speed bin 0)
 
-Code: `bsd/dev/sweet_gpu.c`, boot-arg `sweetgpu=N` runs stages 1..N 60 s after
-boot. Add `ufslogsecs=1` so the 2.5 s checkpoints flush the log before risky
-accesses. Register numbers: Linux v6.6 `a6xx.xml.h`, `a6xx_gmu.xml.h`.
+Code: `bsd/dev/sweet_gpu.c`, boot-arg `sweetgpu=N` runs stages 1..N 2 s after
+the UFS probe (60 s before 0179; `sweetgpudelay=60` for a stage that may hang).
+The 2.5 s checkpoint pauses happen only with `ufslogsecs=1` (since 0179), which
+flushes the log before risky accesses. Register numbers: Linux v6.6 `a6xx.xml.h`, `a6xx_gmu.xml.h`.
 
 | Stage | What | Result |
 | --- | --- | --- |
@@ -612,6 +613,29 @@ userland/jb/sweet-gnssfeed.m. Our qmi.h is identical to theirs.
   (4 while using). Both persist. Weather and Maps (com.apple.weather, com.apple.Maps) authorized: Maps finds the
   position; its map itself stays blank (VectorKit's Metal rendering, not looked at).
 - Not taken: the fork's cellular stand-in (2714-line kernel diff for xnu-12377: "No SIM", the IMEI; no calls).
+
+## From Project Relish (ex coreycusick/ios-guacamole), 2026-12-12
+
+The fork moved to github.com/project-relish (MIT; xnu-12377, iOS 27 / macOS 27, mostly hotdogg now).
+0179 takes four of its 2026-11-26/27 kernel changes, rewritten for our tree (not yet run on the phone):
+
+- Fast start: GPU and touch start 2 s after the UFS probe (were 60 s / 45 s), checkpoints pause only
+  with ufslogsecs. Theirs: menu to lock screen ~120 s -> 57 s. The GPU firmware comes from the ADT; the
+  firmware-file listing is skipped while the root is not mounted. sweetgpudelay= / sweettouchdelay= override.
+- Key debounce: a key change counts after two equal reads 20 ms apart; single-read differences are logged
+  as `SWEET KEYS: glitch N ... ignored`. sweetkeydebounce=0: as before.
+- GPU tables: redwood_gpu_mapped() cleaned every L3 ever made (32768 slots since 0148) after each 4 MB
+  map piece; now a dirty bitmap. redwood_gpu_unmap() now cleans the entries it zeroes (they used to stay
+  dirty in the CPU cache until a later map). Theirs: BoMap 3.8% -> 0.2% of backboardd.
+- Power off / restart from iOS: PE_halt_restart was never set (iOS stopped at "MACH Reboot"). Now PSCI
+  SYSTEM_OFF / SYSTEM_RESET (bsd/dev/sweet_rtc.c). Unlike the fork, power off first sets PS_HOLD to
+  SHUTDOWN (0x85b=0, 0x85a=4, 0x85b=0x80, fixed values, as shim/charger.c), since ABL leaves warm reset.
+  Restart goes to fastboot (PON spare 0x88f = 2<<1); sweetrestart=0 plain reset, sweetpower=0 off.
+  sweet_spmi.c may now read/write only those three PON registers on SID 0.
+
+Still to take from there: the BQ27541/BQ27411 gauge at I2C 0x55 (temperature, capacities, health),
+charger seen within 1 s, /dev/pmem direct mapping for wland/adspd/btd, QoS placement + Low Power Mode,
+their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 
 ## Files app
 

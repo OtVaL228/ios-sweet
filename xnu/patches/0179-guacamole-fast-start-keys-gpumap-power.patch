@@ -1,0 +1,339 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 44f423c..954ade3 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -210,12 +210,22 @@ branch_on(vm_offset_t base, uint32_t off, const char *name, bool poll)
+ }
+ 
+ /* With boot-arg ufslogsecs=1 the persistent log flushes every second: a
+- * pause before a risky access keeps the last line if the access hangs. */
++ * pause before a risky access keeps the last line if the access hangs.
++ * 0179 (after coreycusick/ios-guacamole's fast start, MIT): the 2.5 s pause only
++ * when ufslogsecs is on the command line (bring-up debugging); the pauses were
++ * tens of seconds of every boot. */
+ static void
+ gpu_checkpoint(const char *what)
+ {
++	static int pause = -1;
++	if (pause < 0) {
++		unsigned secs;
++		pause = PE_parse_boot_argn("ufslogsecs", &secs, sizeof(secs)) ? 1 : 0;
++	}
+ 	printf("SWEET GPU: checkpoint: %s\n", what);
+-	gpu_wait_ms(2500);
++	if (pause) {
++		gpu_wait_ms(2500);
++	}
+ }
+ 
+ static void
+@@ -1937,6 +1947,13 @@ static unsigned be_va_count;
+ /* On-demand L2/L3 tables for CB1, carved from contiguous pages. */
+ static uint64_t be_l3_pa[GVA_USER_END >> 21];      /* 0 = none; one L3 covers 2 MB */
+ static vm_offset_t be_l3_kva[GVA_USER_END >> 21];  /* kernel VA of that L3 page */
++/*
++ * 0179: L3 tables written since the last redwood_gpu_mapped(). That cleaned every L3 that
++ * ever existed (a 32768-slot loop since 0148's 64 GB, tables never freed, so the cost grew
++ * with uptime) after each sweet_gpu_map_at piece of 4 MB. Now only the written ones.
++ * (After coreycusick/ios-guacamole's gpu-map-wait, MIT.)
++ */
++static uint64_t be_l3_dirty[(GVA_USER_END >> 21) / 64];
+ /* 0144: the L2 table of each GB of GPU VA (TCR T0SZ 32: four L1 entries); [0] is the stage-7 one */
+ static uint64_t *be_l2[GVA_USER_END >> 30];
+ 
+@@ -2080,6 +2097,8 @@ redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ 	}
+ 	t[(address >> 12) & 0x1ffu] = (phys & ~0xfffull) | PTE_AF | PTE_SH_OS | PTE_AP_UNPRIV |
+ 	    (read_only ? PTE_AP_RO : 0) | PTE_PAGE;
++	unsigned slot = (unsigned)(address >> 21);
++	be_l3_dirty[slot >> 6] |= 1ull << (slot & 63u);
+ 	be_tables_dirty = true;
+ 	return true;
+ }
+@@ -2098,9 +2117,18 @@ redwood_gpu_mapped(void)
+ {
+ 	if (be_tables_dirty) {
+ 		be_tables_dirty = false;
+-		for (unsigned s = 0; s < (GVA_USER_END >> 21); s++) {
+-			if (be_l3_pa[s]) {
+-				flush_dcache64((addr64_t)be_l3_kva[s], 0x1000u, FALSE);
++		for (unsigned w = 0; w < sizeof(be_l3_dirty) / sizeof(be_l3_dirty[0]); w++) {
++			uint64_t bits = be_l3_dirty[w];
++			if (bits == 0) {
++				continue;
++			}
++			be_l3_dirty[w] = 0;
++			while (bits) {
++				unsigned s = w * 64u + (unsigned)__builtin_ctzll(bits);
++				bits &= bits - 1;
++				if (be_l3_pa[s]) {
++					flush_dcache64((addr64_t)be_l3_kva[s], 0x1000u, FALSE);
++				}
+ 			}
+ 		}
+ 		be_tlb_flush();
+@@ -2110,11 +2138,26 @@ redwood_gpu_mapped(void)
+ void
+ redwood_gpu_unmap(uint64_t address, uint64_t size)
+ {
++	/* 0179: clean the entries written here before the TLB flush (they stayed dirty in the
++	 * CPU cache until some later map's clean, so the SMMU's walk could see the old page). */
++	uint64_t *span = NULL, *span_end = NULL;
+ 	for (uint64_t off = 0; off < size; off += 0x1000ull) {
+ 		uint64_t *t = be_l3_for(address + off, false);
+-		if (t != NULL) {
+-			t[((address + off) >> 12) & 0x1ffu] = 0;
++		if (t == NULL) {
++			continue;
+ 		}
++		uint64_t *e = &t[((address + off) >> 12) & 0x1ffu];
++		*e = 0;
++		if (e != span_end) {
++			if (span != NULL) {
++				flush_dcache64((addr64_t)(uintptr_t)span, (unsigned)((span_end - span) * 8), FALSE);
++			}
++			span = e;
++		}
++		span_end = e + 1;
++	}
++	if (span != NULL) {
++		flush_dcache64((addr64_t)(uintptr_t)span, (unsigned)((span_end - span) * 8), FALSE);
+ 	}
+ 	be_tlb_flush();
+ }
+@@ -2653,10 +2696,16 @@ static unsigned gpu_stage;
+ static void
+ gpu_thread(void *arg, wait_result_t result)
+ {
+-	unsigned delay_s = 60;
++	unsigned delay_s = 2;
+ 	(void)arg;
+ 	(void)result;
+-	/* After root mount, the lock screen and the touch driver (45 s). */
++	/*
++	 * Was 60 s (after root mount, the lock screen and the touch driver) while
++	 * bring-up could hang the SoC. 0179: 2 s, so RedwoodGPU is there before
++	 * backboardd draws (libsweet-bbd waits for it); touch starts at 2 s too.
++	 * The firmware comes from the ADT (/sweet-gpu), not the root.
++	 * sweetgpudelay=SECS still overrides (60 for a stage that may hang).
++	 */
+ 	(void)PE_parse_boot_argn("sweetgpudelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET GPU: Adreno 640 stage 1 (read-only) in %u s\n", delay_s);
+ 	gpu_wait_ms(delay_s * 1000u);
+@@ -2699,7 +2748,14 @@ gpu_thread(void *arg, wait_result_t result)
+ 	} else {
+ 		printf("SWEET GPU: CX domain on after ABL: GMU state is read in stage 2\n");
+ 	}
+-	gpu_fw_report();
++	/* Only lists the copies on the root, which may not be mounted yet at 2 s. */
++	vnode_t root = vfs_rootvnode();
++	if (root != NULLVP) {
++		vnode_put(root);
++		gpu_fw_report();
++	} else {
++		printf("SWEET GPU: root not mounted yet: firmware file report skipped (the ADT copies are used)\n");
++	}
+ 	printf("SWEET GPU: stage 1 done\n");
+ 	if (gpu_stage >= 2 && gpu_stage2(gcc, gpucc) && gpu_stage >= 3 && gpu_stage3() &&
+ 	    gpu_stage >= 4 && gpu_stage4() && gpu_stage >= 5 && gpu_stage5() && gpu_stage >= 6 &&
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 252da28..e4f1cec 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -171,9 +171,13 @@ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[3] = {0, 0, 0};
++	int pending[3] = {-1, -1, -1};  /* 0179: a change seen once, waiting for the next read to agree */
++	unsigned glitches = 0;
+ 	unsigned errors = 0;
++	unsigned debounce = 1;
+ 	(void)arg;
+ 	(void)result;
++	(void)PE_parse_boot_argn("sweetkeydebounce", &debounce, sizeof(debounce));
+ 	for (;;) {
+ 		uint8_t pon = 0, vup = 0xff, vdn = 0xff;
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+@@ -195,13 +199,34 @@ keys_thread(void *arg, wait_result_t result)
+ 		} else {
+ 			errors = 0;
+ 		}
++		/*
++		 * 0179 debounce (after coreycusick/ios-guacamole, MIT): a single read that
++		 * differed reached iOS as a full press (phantom lock / volume presses). A
++		 * change counts only when two reads in a row (20 ms apart) agree; one-off
++		 * differences are dropped and logged as glitches. sweetkeydebounce=0: as before.
++		 */
+ 		for (int k = 0; k < 3; ++k) {
+-			if (ok[k] && now[k] != state[k]) {
+-				state[k] = now[k];
+-				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio6=%#x gpio7=%#x\n",
+-				    k, state[k], pon, vup, vdn);
+-				sweet_hid_key(k, state[k]);
++			if (!ok[k]) {
++				continue;
+ 			}
++			if (now[k] == state[k]) {
++				if (pending[k] >= 0) {
++					glitches++;
++					printf("SWEET KEYS: glitch %u: key=%d read %d once (pon=%#x gpio6=%#x gpio7=%#x), ignored\n",
++					    glitches, k, pending[k], pon, vup, vdn);
++				}
++				pending[k] = -1;
++				continue;
++			}
++			if (debounce && pending[k] != now[k]) {
++				pending[k] = now[k];    /* first read of a change: wait for the next one */
++				continue;
++			}
++			pending[k] = -1;
++			state[k] = now[k];
++			printf("SWEET KEYS: key=%d down=%d pon=%#x gpio6=%#x gpio7=%#x\n",
++			    k, state[k], pon, vup, vdn);
++			sweet_hid_key(k, state[k]);
+ 		}
+ 		if (slider_mode) {
+ 			slider_poll();
+diff --git a/bsd/dev/sweet_rtc.c b/bsd/dev/sweet_rtc.c
+index e5257ef..c771d54 100644
+--- a/bsd/dev/sweet_rtc.c
++++ b/bsd/dev/sweet_rtc.c
+@@ -133,4 +133,90 @@ sweet_rtc_init(void)
+ 		clock_set_calendar_microtime((clock_sec_t)now, 0);
+ 	}
+ }
++
++/*
++ * 0179: power off and restart from iOS. They got as far as "MACH Reboot" and stopped:
++ * nothing set PE_halt_restart, so IOPlatformExpert::haltRestart returned -1 (as
++ * coreycusick/ios-guacamole found on iOS 27, MIT; their fix is PSCI alone).
++ * The SM8150's TZ implements PSCI SYSTEM_OFF / SYSTEM_RESET (SMC conduit). But ABL leaves
++ * the PM8150's PS_HOLD reset type at warm reset (PS_HOLD_RST_CTL 0x85a = 0x01), so a bare
++ * SYSTEM_OFF would restart: first qpnp_pon_reset_config(PON_POWER_OFF_SHUTDOWN), as
++ * shim/charger.c power_off() (tested 2026-11-16): CTL2 0x85b bit 7 off, 10 sleep clocks,
++ * CTL type 4 = SHUTDOWN, bit 7 on.
++ * Restart lands in fastboot by default (PON_SOFT_RB_SPARE 0x88f [7:1] = 2, as the shim's
++ * reboot-to-bootloader): this kernel only ever runs from `fastboot boot`.
++ * sweetrestart=0: a plain reset (ABL boots the boot partition). sweetpower=0: as before.
++ * Only a requested halt/restart is handled; panics keep their screen (-1).
++ */
++extern int (*PE_halt_restart)(unsigned int type);
++static int sweet_restart_bl = 1;
++
++static uint64_t
++sweet_psci(uint64_t fn)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8",
++	    "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++static int
++sweet_halt_restart(unsigned int type)
++{
++	/* kPEHaltCPU 0, kPERestartCPU 1, kPEUPSDelayHaltCPU 3 (IOPlatformExpert.h) */
++	if (type != 0 && type != 1 && type != 3) {
++		return -1;
++	}
++	bool restart = type == 1;
++	/*
++	 * sweet_keys.c reads the same PON APID through its own observer lane without our lock,
++	 * so no read-modify-write of PS_HOLD here: fixed values. ABL leaves CTL 0x01, CTL2 0x80
++	 * (shim/spmi.c, guac-probe v5); the shutdown sequence writes 0x00, 0x04, 0x80.
++	 * The spare byte is read twice and must agree, else bit 0 is taken as 0.
++	 */
++	int spmi = sweet_spmi_init();
++	if (restart && sweet_restart_bl) {
++		uint8_t a = 0, b = 1;
++		bool same = spmi == 0 && sweet_spmi_read(0, 0x88f, &a) == 0 && sweet_spmi_read(0, 0x88f, &b) == 0 &&
++		    a == b;
++		uint8_t v = (uint8_t)((same ? (a & 0x01u) : 0u) | (0x02u << 1));     /* PON_RESTART_REASON_BOOTLOADER */
++		if (spmi == 0 && sweet_spmi_write(0, 0x88f, v) == 0) {
++			printf("SWEET POWER: restart into fastboot (PON spare %#x%s -> %#x)\n", a, same ? "" : " unread", v);
++		} else {
++			printf("SWEET POWER: PON spare not set: plain restart\n");
++		}
++	} else if (!restart) {
++		if (spmi == 0 && sweet_spmi_write(0, 0x85b, 0x00) == 0) {   /* PS_HOLD_RST_CTL2: reset off */
++			delay(1000);                    /* 10 sleep clocks (32 kHz), +50% */
++			int e = sweet_spmi_write(0, 0x85a, 0x04);           /* PS_HOLD_RST_CTL: SHUTDOWN */
++			e |= sweet_spmi_write(0, 0x85b, 0x80);               /* reset on again */
++			printf("SWEET POWER: PS_HOLD reset type -> shutdown%s\n", e ? " (a write failed)" : "");
++		} else {
++			printf("SWEET POWER: PS_HOLD type not set: SYSTEM_OFF may restart\n");
++		}
++	}
++	printf("SWEET POWER: %s through PSCI\n", restart ? "restart" : "power off");
++	delay(100000);
++	uint64_t r = sweet_psci(restart ? 0x84000009ull : 0x84000008ull);
++	/* only reached if the firmware refused */
++	printf("SWEET POWER: PSCI %s returned %#llx\n", restart ? "SYSTEM_RESET" : "SYSTEM_OFF", (unsigned long long)r);
++	return -1;
++}
++
++void sweet_power_init(void);
++void
++sweet_power_init(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("sweetpower", &on, sizeof(on));
++	(void)PE_parse_boot_argn("sweetrestart", &sweet_restart_bl, sizeof(sweet_restart_bl));
++	if (on && PE_halt_restart == NULL) {
++		PE_halt_restart = sweet_halt_restart;
++		printf("SWEET POWER: shutdown and restart through PSCI (restart into %s)\n",
++		    sweet_restart_bl ? "fastboot" : "the boot partition");
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index bc9cc9c..897c716 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -98,6 +98,8 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	    peripheral == 0x60 :                                        /* 0133: PM8150 RTC (sweet_rtc.c) */
+ 	    sid == 2 && (charger || peripheral == 0x15 ||                /* 0167: PM8150B Type-C (Rp) */
+ 	    peripheral == 0x40 || peripheral == 0x41);                  /* 0136: PM8150B FG gen4 */
++	/* 0179: PM8150 PON PS_HOLD_RST_CTL/CTL2 and PON_SOFT_RB_SPARE, for power off / restart (sweet_rtc.c) */
++	allowed |= sid == 0 && (addr == 0x85a || addr == 0x85b || addr == 0x88f);
+ 	if (!sp_ready || !out || !allowed || addr > 0xffffu) {
+ 		return -1;
+ 	}
+@@ -139,6 +141,8 @@ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
+ 	for (unsigned i = 0; i < sizeof(writable) / sizeof(writable[0]); ++i) {
+ 		allowed |= sid == 2 && addr == writable[i];
+ 	}
++	/* 0179: the PON registers shim/spmi.c writes (PS_HOLD type, reboot reason), for sweet_rtc.c's power off */
++	allowed |= sid == 0 && (addr == 0x85a || addr == 0x85b || addr == 0x88f);
+ 	if (!sp_ready || !allowed) {
+ 		return -1;
+ 	}
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 9cf1db5..50956c1 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -545,7 +545,7 @@ touch_se_init(void)
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+-	unsigned delay_s = 45;
++	unsigned delay_s = 2;	/* 0179: was 45 s; the GPU starts at 2 s too */
+ 	(void)arg;
+ 	(void)result;
+ 	/*
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index a4236c3..78e9c21 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -957,6 +957,8 @@ bsd_init(void)
+ 	/* Wall clock from the PM8150 RTC + our offset file on the root (0133). */
+ 	extern void sweet_rtc_init(void);
+ 	sweet_rtc_init();
++	extern void sweet_power_init(void);
++	sweet_power_init();      /* 0179: iOS power off / restart through PSCI (bsd/dev/sweet_rtc.c) */
+ 	extern void sweet_pmem_init(void);
+ 	sweet_pmem_init();       /* 0138: /dev/pmem with sweetpmem=1 (bsd/dev/sweet_pmem.c) */
+ 	extern void flame_wlan_init(void);
