@@ -48,6 +48,21 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   passes incl. blending/depth/MRT/indirect/4x MSAA, IOSurface read/draw/blit, the nmb_* draw/blit/completion); 2000
   dispatches in 20 command buffers: 1.36 us CPU per dispatch encode, 7.3 us per commit, 101k dispatches/s.
 
+- Step 4: SweetMetal2 with both drivers. `RELISH_GPU=../metal-work/relish-gpu sh userland/metal2/build.sh`:
+  userland/metal2/mknmbdispatch.py (Relish's tools/nmbdispatch.py + our fixes) writes one nmb_* per function of our
+  bridge header, calling relish-metal (librelish_nmb.dylib in the bundle) or the bridge (its nmb_* renamed m2v_nmb_*),
+  once per process: RELISH_METAL=1/0, else /var/local/relish-metal-clients (name a line, "*", "-NAME"); log
+  /var/local/relish-metal.log. Our header vs relish-metal's Rust: NmbTextureDescriptor, the pipeline descriptors and
+  the render pass (attachments) are longer there with the same prefix, so relish-metal gets zero-padded copies
+  (copied back for nmb_texture_describe); nmb_texture_new_on_surface has another signature there (device first, no
+  YCbCr): answered NULL under relish-metal. relish-metal's nmb_function_attribute_count/_at were stubs: implemented
+  (userland/metal2/relish-attributes.patch, on relish-gpu's metal/src). The frontend now also declares MTLFunction,
+  MTLLibrary, the pipeline/sampler/depth-stencil states, MTLHeap, events, fence, queue, command buffer
+  ("vertexFunction is not a MTLFunction." from Apple's descriptor setters).
+  Phone: Relish's relish_mtltest.m built for iOS as /var/local/bin/mtltest (system Metal.framework, our plugin):
+  RELISH_METAL=0 (bridge) and =1 (relish-metal, "device FD640") both PASS draw/blit/completed/surface; 200 command
+  buffers of one draw: 357 us each on the bridge, 131 us on relish-metal.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

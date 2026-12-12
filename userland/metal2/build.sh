@@ -19,8 +19,19 @@ if xcrun -sdk iphoneos -f metal >/dev/null 2>&1; then
 	{ echo "/* generated from rotate.metal (xcrun metal / metallib, see build.sh) */"; xxd -i -n kRotationMetallib out/rotate.metallib; } > rotate_metallib.h
 fi
 rm -rf "$B" && mkdir -p "$B"
+# RELISH_GPU=../metal-work/relish-gpu (docs/native-metal.md, step 4): each process chooses relish-metal
+# (librelish_nmb.dylib in the bundle, Mesa gallium freedreno) or this bridge, by RELISH_METAL=1/0 or
+# /var/local/relish-metal-clients; the bridge's nmb_* are renamed m2v_nmb_* under the dispatch (mknmbdispatch.py)
+LINKBRIDGE=$BRIDGE
+if [ -n "$RELISH_GPU" ]; then
+	mkdir -p out/relish
+	python3 mknmbdispatch.py "$RELISH_GPU" bridge/NativeMetalObjects.h out/relish/nmb_dispatch.c out/relish/m2v.syms
+	$CC -O2 -std=c11 -I. -Wno-unused-function -c out/relish/nmb_dispatch.c -o out/relish/nmb_dispatch.o
+	/opt/homebrew/opt/llvm/bin/llvm-objcopy --redefine-syms=out/relish/m2v.syms "$BRIDGE" out/relish/libbridge_m2v.a
+	LINKBRIDGE="out/relish/nmb_dispatch.o out/relish/libbridge_m2v.a"
+fi
 $CC -x objective-c++ -std=c++17 -fobjc-arc -O2 -g -Wall -Wno-deprecated-declarations -Wno-unused-function -bundle \
-	-o "$B/SweetMetal2" SweetMetal2.mm NativeBridgeMetalFrontend.mm -x none "$BRIDGE" -Wl,-dead_strip -lc++ \
+	-o "$B/SweetMetal2" SweetMetal2.mm NativeBridgeMetalFrontend.mm -x none $LINKBRIDGE -Wl,-dead_strip -lc++ \
 	-framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>&1 |
 	grep -v "was built for newer 'iOS' version" || true
 [ -f "$B/SweetMetal2" ] || exit 1
@@ -28,6 +39,10 @@ rm -rf out/SweetMetal2.dSYM; mv "$B/SweetMetal2.dSYM" out/ 2>/dev/null || dsymut
 strip -x "$B/SweetMetal2"
 cp Info.plist "$B/Info.plist"
 cp "$TURNIP" "$B/libvulkan_freedreno.dylib"
+if [ -n "$RELISH_GPU" ]; then
+	cp "$RELISH_GPU/out/librelish_nmb.dylib" "$B/librelish_nmb.dylib"
+	codesign -f -s - "$B/librelish_nmb.dylib" 2>/dev/null
+fi
 strip -x "$B/libvulkan_freedreno.dylib"
 codesign -f -s - "$B/libvulkan_freedreno.dylib" 2>/dev/null
 codesign -f -s - "$B" 2>/dev/null

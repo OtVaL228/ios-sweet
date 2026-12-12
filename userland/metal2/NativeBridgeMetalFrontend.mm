@@ -1844,6 +1844,19 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  // so its occlusion-query passes had none (setVisibilityResultMode with no buffer). Conformance only answers conformsToProtocol:.
  class_addProtocol([NBBuffer class],@protocol(MTLBuffer));
  class_addProtocol([NBTexture class],@protocol(MTLTexture));
+ // and the rest ("vertexFunction is not a MTLFunction." from MTLRenderPipelineDescriptor's setter, relish-mtltest)
+ class_addProtocol([NBFunction class],@protocol(MTLFunction));
+ class_addProtocol([NBLibrary class],@protocol(MTLLibrary));
+ class_addProtocol([NBRenderPipeline class],@protocol(MTLRenderPipelineState));
+ class_addProtocol([NBComputePipeline class],@protocol(MTLComputePipelineState));
+ class_addProtocol([NBSampler class],@protocol(MTLSamplerState));
+ class_addProtocol([NBDepthStencil class],@protocol(MTLDepthStencilState));
+ class_addProtocol([NBHeap class],@protocol(MTLHeap));
+ class_addProtocol([NBEvent class],@protocol(MTLEvent));
+ class_addProtocol([NBSharedEvent class],@protocol(MTLSharedEvent));
+ class_addProtocol([NBFence class],@protocol(MTLFence));
+ class_addProtocol([NBQueue class],@protocol(MTLCommandQueue));
+ class_addProtocol([NBCommandBuffer class],@protocol(MTLCommandBuffer));
  if(Protocol *bp=objc_getProtocol("MTLBufferSPI"))class_addProtocol([NBBuffer class],bp);
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
