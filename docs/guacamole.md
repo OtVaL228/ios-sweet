@@ -40,9 +40,11 @@ as coming from a device tree (DT) or Linux.
 
 ## Workflow
 
-- Kernel: GitHub Actions on this fork, `gh workflow run xnu.yml --ref guacamole`.
-- Kernel on this Mac (when GitHub's macOS arm64 runners have no capacity:
-  "The job was not acquired by Runner of type hosted"): `tools/xnu-local-build.sh --full`
+- Kernel: built on this Mac only (since 2026-12-12). GitHub Actions' `xnu.yml`
+  pins macos-14, which GitHub no longer offers ("The configuration
+  'macos-14-arm64-us-default' is not supported", runs cancelled at once; last
+  CI success 2026-10-27).
+- Kernel on this Mac: `tools/xnu-local-build.sh --full`
   once (~20 min: blacktop build.sh at the CI commit, KDK 13.5 unpacked under
   ../xnu-local without sudo), then `tools/xnu-local-build.sh` applies new
   xnu/patches and makes incrementally. It uses this Mac's Xcode (27): its iig
