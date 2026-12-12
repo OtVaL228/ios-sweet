@@ -624,7 +624,11 @@ userland/jb/sweet-gnssfeed.m. Our qmi.h is identical to theirs.
 ## From Project Relish (ex coreycusick/ios-guacamole), 2026-12-12
 
 The fork moved to github.com/project-relish (MIT; xnu-12377, iOS 27 / macOS 27, mostly hotdogg now).
-0179 takes four of its 2026-11-26/27 kernel changes, rewritten for our tree (not yet run on the phone):
+0179 takes four of its 2026-11-26/27 kernel changes, rewritten for our tree. Phone (ios-fast1/fast2,
+2026-12-12): UFS at 54.3 s, GPU stage 1 done 56.4, RedwoodGPU published 57.4 (stages 2-10 in ~1 s), touch
+mapped 56.4, SpringBoard exec 57.0, backboardd found RedwoodGPU "after 0 s" at 59.1, SSH ~45 s after
+`fastboot boot` (the GPU used to start 60 s after UFS, plus ~40 s of checkpoint pauses). `reboot` over SSH
+landed in fastboot ~9 s later. Power off and the debounce (no glitch lines yet) not yet seen.
 
 - Fast start: GPU and touch start 2 s after the UFS probe (were 60 s / 45 s), checkpoints pause only
   with ufslogsecs. Theirs: menu to lock screen ~120 s -> 57 s. The GPU firmware comes from the ADT; the
