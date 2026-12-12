@@ -1,0 +1,39 @@
+diff --git a/crates/metal2vulkan/src/pipeline/link/vertex.rs b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+index 2a3bbc2..854e59b 100644
+--- a/crates/metal2vulkan/src/pipeline/link/vertex.rs
++++ b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+@@ -136,11 +136,14 @@ fn resolve<'a>(
+     }
+     let mut out = BTreeMap::new();
+     for (&a, &numeric) in attributes {
+-        let attr = desc
+-            .and_then(|d| d.attributes.get(&a))
+-            .ok_or(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
+-                attribute: a,
+-            }))?;
++        // ios-sweet 0105 (Project Relish's 0043, MIT): an attribute the function reads and the descriptor
++        // lacks is left out of the projection (no fetch: the location has no vertex attribute, so it
++        // reads whatever the device leaves there), as Apple's driver makes such a pipeline without
++        // validation. Minecraft (bgfx) makes such pipelines with an empty vertex descriptor, and
++        // refusing them left every draw undrawn (black after the Mojang splash).
++        let Some(attr) = desc.and_then(|d| d.attributes.get(&a)) else {
++            continue;
++        };
+         let layout = desc.and_then(|d| d.layouts.get(&attr.buffer_index)).ok_or(
+             Error::InvalidDescriptor(DescriptorError::VertexLayout {
+                 layout: attr.buffer_index,
+@@ -306,6 +309,14 @@ pub fn vertex_input_state(
+     let numeric: BTreeMap<u32, IoNumeric> = used.iter().map(|(a, (n, _))| (*a, *n)).collect();
+     let (resolved, moved) = resolve(desc, &numeric, p, pulled_vertex_buffers, pull_every)?;
+     for (a, (_, fetch)) in &used {
++        // Absent from the descriptor (0105): resolve left it out, and the stage reads it as a
++        // fixed-function input with no vertex attribute.
++        if !resolved.contains_key(a)
++            && *fetch == VertexFetch::FixedFunction
++            && !desc.is_some_and(|d| d.attributes.contains_key(a))
++        {
++            continue;
++        }
+         // The stage was compiled under another projection (a `Compiled` stage source whose
+         // `LowerInputs` do not fit this descriptor).
+         if resolved.get(a).map(fetch_of) != Some(*fetch) {

@@ -1827,6 +1827,12 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  // MTLTextureImplementation." on every miss (~600 lines/s from backboardd while scrolling).
  {Protocol *tp=objc_getProtocol("MTLTextureImplementation");if(tp)class_addProtocol([NBTexture class],tp);
   NBLOG(@"native-metal: MTLTextureImplementation %s",tp?([NBTexture conformsToProtocol:tp]?"adopted":"not adopted"):"missing");}
+ // 2026-12-12: Metal's descriptor setters check the public protocols too. -[MTLRenderPassDescriptorInternal
+ // setVisibilityResultBuffer:] logged "buffer is not a MTLBuffer." ~280 times a second for Minecraft and dropped the buffer,
+ // so its occlusion-query passes had none (setVisibilityResultMode with no buffer). Conformance only answers conformsToProtocol:.
+ class_addProtocol([NBBuffer class],@protocol(MTLBuffer));
+ class_addProtocol([NBTexture class],@protocol(MTLTexture));
+ if(Protocol *bp=objc_getProtocol("MTLBufferSPI"))class_addProtocol([NBBuffer class],bp);
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
  return gDeviceObject;

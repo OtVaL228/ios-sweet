@@ -743,6 +743,13 @@ userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /u
   metal2vulkan's Function::vertex_attributes / stage_input_attributes, and the frontend answers vertexAttributes /
   stageInputAttributes (Relish's adrenometal-vattr, MIT). Bridge rebuilt with tools/build-m2v-bridge.sh (old .a kept
   as libnative_metal_bridge.a.pre-vattr in ../metal-work).
+- Still black. Bridge patch 0105 (userland/metal2/bridge/patches; Relish's bridge 0043, MIT): a vertex attribute the
+  function reads and the descriptor lacks is left unfetched instead of refusing the pipeline (bgfx makes pipelines with
+  an empty vertex descriptor; refused, every draw went undrawn; the refusal reached the app only, not our log).
+- Minecraft's unified log: "(Metal) buffer is not a MTLBuffer." ~280/s. Found in Metal's __TEXT (exports -text, the
+  string's neighbours): -[MTLRenderPassDescriptorInternal setVisibilityResultBuffer:] rejects our NBBuffer (no
+  MTLBuffer conformance) and drops it, so occlusion-query passes had no buffer. The frontend now declares NBBuffer
+  MTLBuffer (+ MTLBufferSPI) and NBTexture MTLTexture (class_addProtocol, as the device): 0 such lines after.
 
 ## Files app
 
