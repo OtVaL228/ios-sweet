@@ -343,9 +343,40 @@ static NBTexture *surfaceYCbCrTexture(NBBuffer *buffer,MTLTextureDescriptor *d,I
 @property(nonatomic) MTLFunctionType functionType;
 @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
 @end
+// 2026-12-12: MTLVertexAttribute / MTLAttribute as vertexAttributes and stageInputAttributes answer them (MTLVertexAttribute's
+// getters: isActive, isPatchData, isPatchControlPointData). From Project Relish's adrenometal-vattr (MIT).
+@interface NBAttribute : NSObject
+@property(nonatomic,copy) NSString *name;
+@property(nonatomic) NSUInteger attributeIndex;
+@property(nonatomic) MTLDataType attributeType;
+@property(nonatomic) BOOL active,patchData,patchControlPointData;
+@end
+@implementation NBAttribute
+- (BOOL)isActive {return _active;}
+- (BOOL)isPatchData {return _patchData;}
+- (BOOL)isPatchControlPointData {return _patchControlPointData;}
+- (NSString *)description {return [NSString stringWithFormat:@"<NBAttribute %@ [[attribute(%lu)]] type %lu%@>",_name,(unsigned long)_attributeIndex,
+                                    (unsigned long)_attributeType,_active?@"":@" inactive"];}
+@end
+// bgfx (Minecraft) builds its vertex descriptors from vertexAttributes; unanswered (nil), every one was empty and the game drew
+// nothing after the Mojang splash. nil when the function has none (as Metal).
+static NSArray *functionAttributes(NmbFunction *handle,bool stageInput) {
+ if(!handle)return nil;
+ const int32_t n=nmb_function_attribute_count(handle,stageInput);if(n<0)return nil;
+ NSMutableArray *out=[NSMutableArray arrayWithCapacity:(NSUInteger)n];
+ for(int32_t i=0;i<n;i++) {
+  char name[256]={};uint64_t index=0,type=0;uint32_t flags=0;
+  if(!nmb_function_attribute_at(handle,stageInput,(uint32_t)i,name,sizeof name,&index,&type,&flags))return nil;
+  NBAttribute *a=[NBAttribute new];a.name=@(name);a.attributeIndex=(NSUInteger)index;a.attributeType=(MTLDataType)type;
+  a.active=(flags&1)!=0;a.patchData=(flags&2)!=0;a.patchControlPointData=(flags&4)!=0;[out addObject:a];
+ }
+ return out;
+}
 @implementation NBFunction
 - (void)dealloc {nmb_function_release(_handle);}
 - (MTLFunctionOptions)options {return MTLFunctionOptionNone;}
+- (NSArray *)vertexAttributes {return functionAttributes(_handle,false);}
+- (NSArray *)stageInputAttributes {return functionAttributes(_handle,true);}
 @end
 // The target's own accessors of MTLFunctionConstantValues (as the offline frontend reads them); their ABI is checked before any call.
 @interface MTLFunctionConstantValues (NBOriginalConstantAccess)

@@ -114,6 +114,9 @@ NmbFunction *nmb_function_new_specialized(NmbLibrary *, const char *name, const 
 void nmb_function_release(NmbFunction *);
 /* Metal's MTLFunctionType (1 vertex, 2 fragment, 3 kernel, ...). */
 uint64_t nmb_function_type(const NmbFunction *);
+int32_t nmb_function_attribute_count(const NmbFunction *, bool stage_input);   // -1: none (nil)
+bool nmb_function_attribute_at(const NmbFunction *, bool stage_input, uint32_t at, char *name, size_t capacity, uint64_t *index,
+                               uint64_t *data_type, uint32_t *flags);   // flags: 1 active, 2 patch data, 4 patch control point data
 
 NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *);
 void nmb_compute_pipeline_release(NmbComputePipeline *);

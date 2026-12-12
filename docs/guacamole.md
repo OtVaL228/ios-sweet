@@ -738,6 +738,11 @@ userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /u
   a shadow is made). The turning shader is userland/metal2/rotate.metal, precompiled into rotate_metallib.h (our
   device has no MSL source compiler; build.sh regenerates it when Xcode's Metal Toolchain is installed). Phone:
   "rotated framebuffer: turn N into surface 0x39c", Minecraft running (434 % CPU).
+- Then the Mojang splash, then black: bgfx builds its vertex descriptors from MTLFunction.vertexAttributes, which we
+  answered nil. The bridge (userland/metal2/bridge/NativeMetalObjects.rs) now has nmb_function_attribute_count/_at over
+  metal2vulkan's Function::vertex_attributes / stage_input_attributes, and the frontend answers vertexAttributes /
+  stageInputAttributes (Relish's adrenometal-vattr, MIT). Bridge rebuilt with tools/build-m2v-bridge.sh (old .a kept
+  as libnative_metal_bridge.a.pre-vattr in ../metal-work).
 
 ## Files app
 
