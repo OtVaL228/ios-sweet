@@ -644,8 +644,18 @@ landed in fastboot ~9 s later. Power off and the debounce (no glitch lines yet) 
   Restart goes to fastboot (PON spare 0x88f = 2<<1); sweetrestart=0 plain reset, sweethalt=0 off (sweetpower is the power census interval).
   sweet_spmi.c may now read/write only those three PON registers on SID 0.
 
-Still to take from there: the BQ27541/BQ27411 gauge at I2C 0x55 (temperature, capacities, health),
-charger seen within 1 s, /dev/pmem direct mapping for wland/adspd/btd, QoS placement + Low Power Mode,
+0180, battery gauge (bsd/dev/sweet_gauge.c, adapted from Relish's, read only: no R_a table, which needs an
+unseal): the chip at I2C 0x55 (QUP1 SE0, GPIO88/89 muxed to qup8) is a BQ27411 (DEVICE_TYPE 0x421). Phone
+(ios-gauge2): full charge 2687 of 3940 mAh (68%), 34.8 C, gauge SOC 70% vs the FG's 75%, flags 0x108.
+SweetBattery reads it every poll: Temperature from it (the FG's 0x4150 stand-in 25 C gone), MaxCapacity /
+AppleRawMaxCapacity / NominalChargeCapacity = full charge, DesignCapacity 3940, CycleCount (0: the BQ27411
+has no cycle command); percentage still the FG's. ioreg shows them; `sysctl kern.sweet_gauge` reads afresh.
+- io_submap is 8 MB on arm and ml_io_map's mappings in it are permanent. ios-gauge1 panicked in GPU stage 10:
+  "kmem_alloc(io_submap, 262144, 0x100021) failed with 3" (sweet_gpu.c re-mapped GPU/GMU/SMMU in every
+  stage, ~3 MB, and the gauge added ~0.8 MB). 0180: sweet_gpu.c caches its mappings (gpu_io_map), the gauge
+  maps from kernel_map (ml_io_map_unmappable, as /dev/pmem). New drivers: map once, or use kernel_map.
+
+Still to take from there: charger seen within 1 s, /dev/pmem direct mapping for wland/adspd/btd, QoS placement + Low Power Mode,
 their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 
 ## Files app

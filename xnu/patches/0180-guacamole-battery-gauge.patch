@@ -1,0 +1,867 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1a50a31..ee088a1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -117,6 +117,7 @@ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_mailbox.c			standard
+ bsd/dev/sweet_rtc.c			standard
++bsd/dev/sweet_gauge.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/sweet_gauge.c b/bsd/dev/sweet_gauge.c
+new file mode 100644
+index 0000000..8195019
+--- /dev/null
++++ b/bsd/dev/sweet_gauge.c
+@@ -0,0 +1,455 @@
++/*
++ * GUACAMOLE (OnePlus 7 Pro, SM8150) battery gauge, read only (0180).
++ *
++ * Adapted from Project Relish's bsd/dev/sweet_gauge.c (relish-xnu-sm8150, ex coreycusick/ios-guacamole,
++ * 2026-11-26, MIT License, Copyright (c) 2026 Corey Cusick); trimmed for this tree: no R_a table read
++ * (that unseals the chip), no Type-C log. Their notes, kept:
++ *
++ * The TI BQ27541 at I2C 0x55 on QUP wrapper 1 SE0 (DT i2c@a80000, Android i2c-3, qupv3_se8_i2c: SDA/SCL
++ * GPIO88/89 function qup8, 100 kHz), next to the Warp MCU (0x26, not touched). Android's "battery"
++ * power_supply (charge_full, cycle_count) is this chip. The boot chain leaves GPIO88/89 as plain GPIOs, so
++ * they are muxed here as Android's qupv3_se8_i2c_active: TLMM NORTH tile (0x03900000), function qup8 =
++ * mux 2 (pinctrl-sm8150.c PINGROUP(88/89, NORTH, tsif1, qup8, ...)), 2 mA, no bias.
++ *
++ * OnePlus's driver (bq27541_fuelgauger.c, CONFIG_GAUGE_BQ27411) finds one of two chips at 0x55, told apart
++ * by Control(DEVICE_TYPE) (write 0x00 = subcommand 0x0001, read 0x00): 0x0541 BQ27541, 0x0421 BQ27411.
++ * Both 16-bit little endian. BQ27541 (TI SLUSA10): temp 0x06 (0.1 K), volt 0x08 (mV), flags 0x0a,
++ * remaining 0x10, full charge 0x12 (mAh), avg current 0x14 (mA), cycle count 0x2a, SOC 0x2c (%), design
++ * 0x3c (mAh). BQ27411 (bq27421-G1 family, TI SLUUAC5): temp 0x02, volt 0x04, flags 0x06, remaining 0x0c,
++ * full charge 0x0e, avg current 0x10, SOC 0x1c, design 0x3c; no cycle count command (reported as 0).
++ * The DEVICE_TYPE subcommand is the only write; it changes nothing in the chip.
++ *
++ * Clocks (Linux gcc-sm8150.c): APCS vote 0x5200c bits 18/19 (wrap1 core 2x / core), 20 (m_ahb), 21
++ * (s_ahb), 22 (wrap1 s0); RCG gcc_qupv3_wrap1_s0_clk_src 0x18148; branches 0x18004 / 0x18008 / 0x18144.
++ * GENI I2C as sweet_touch.c's engine (its own SE and state; touch is on QUP wrapper 2).
++ *
++ * sweet_gauge_read(): 0 and the values, or an errno; SweetBattery calls it every 5 minutes. Boot-arg
++ * sweetgauge=0 turns it off. sysctl kern.sweet_gauge (read): a fresh reading as text plus the setup log.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <machine/machine_routines.h>
++#include <vm/pmap.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++/* 0180: from kernel_map, not the 8 MB io_submap (permanent mappings; the GPU stages filled it). */
++#define ga_map(pa, size) ml_io_map_unmappable((pa), (size), VM_WIMG_IO)
++
++struct sweet_gauge {
++	unsigned fcc, design, remaining, cycles, soc, mv, flags;
++	int ma, decikelvin;
++};
++int sweet_gauge_read(struct sweet_gauge *g);
++
++#define GA_SE_PA        0x00a80000u /* QUP wrapper 1, SE0 (qupv3_se8) */
++#define GA_GCC_PA       0x00100000u
++#define GA_GCC_VOTE     0x5200cu
++#define GA_GCC_MASK     ((1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 22))
++#define GA_RCG          0x18148u
++#define GA_ADDR         0x55u
++#define GA_NORTH_PA     0x03900000u
++#define GA_SDA          88u
++#define GA_SCL          89u
++#define GA_CFG(n)       ((uint32_t)(n) * 0x1000u)
++
++#define SE_STATUS       0x040u
++#define SE_MCLK         0x048u
++#define SE_FW           0x068u
++#define SE_CLK_SEL      0x07cu
++#define SE_DMA          0x258u
++#define SE_TX_LEN       0x26cu
++#define SE_RX_LEN       0x270u
++#define SE_SCL          0x278u
++#define SE_CMD          0x600u
++#define SE_CTRL         0x604u
++#define SE_IRQ          0x610u
++#define SE_IRQ_EN       0x614u
++#define SE_IRQ_CLR      0x618u
++#define SE_TX           0x700u
++#define SE_RX           0x780u
++#define SE_TX_COUNT     0x800u
++#define SE_RX_COUNT     0x804u
++#define SE_HW_TX        0xe24u
++#define SE_HW_RX        0xe28u
++#define SE_TX_WM        0x80cu
++#define SE_RX_WM_IRQ    (1u << 26)
++#define SE_RX_LAST      (1u << 27)
++#define SE_TX_WM_IRQ    (1u << 30)
++#define SE_DONE         (1u << 0)
++#define SE_NACK         (1u << 10)
++#define SE_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | (1u << 13) | (3u << 24) | (3u << 28))
++#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
++#define SE_PACK0        0x0007f8feu
++#define SE_PACK1        0x000ffefeu
++
++static struct {
++	vm_offset_t gcc, se, north;
++	unsigned clk_sel, sent, got, fails, type;
++	bool tried, ready, dead, off;
++	uint32_t irq_last;
++	int err_last;
++} ga;
++/* the last message also kept for sysctl kern.sweet_gauge (the boot log may have scrolled away) */
++static char ga_why[1024];
++#define GA_LOG(...) do { char _l[160]; printf(__VA_ARGS__); snprintf(_l, sizeof(_l), __VA_ARGS__); \
++	if (strlen(ga_why) + strlen(_l) < sizeof(ga_why)) strlcat(ga_why, _l, sizeof(ga_why)); } while (0)
++static LCK_GRP_DECLARE(ga_grp, "sweet-gauge");
++static LCK_MTX_DECLARE(ga_lock, &ga_grp);
++
++static uint32_t
++ga_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++ga_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static bool
++ga_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(ga_rd(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++ga_clocks(void)
++{
++	ga_wr(ga.gcc, GA_GCC_VOTE, ga_rd(ga.gcc, GA_GCC_VOTE) | GA_GCC_MASK);
++	uint32_t dfs = ga_rd(ga.gcc, GA_RCG + 0x14u), cfg = ga_rd(ga.gcc, GA_RCG + 4u);
++	GA_LOG("SWEET GAUGE: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n", ga_rd(ga.gcc, GA_GCC_VOTE),
++	    ga_rd(ga.gcc, GA_RCG), cfg, dfs);
++	ga.clk_sel = 0;
++	if (dfs & 1u) {
++		int level = -1;
++		for (unsigned l = 0; l < 8; ++l) {
++			uint32_t lc = ga_rd(ga.gcc, GA_RCG + 0x1cu + 4u * l);
++			if (level < 0 && (lc & 0x371fu) == 1u) {
++				level = (int)l;
++			}
++		}
++		if (level < 0) {
++			GA_LOG("SWEET GAUGE: no XO/1 DFS level\n");
++			return false;
++		}
++		ga.clk_sel = (unsigned)level;
++	} else {
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
++		ga_wr(ga.gcc, GA_RCG + 4u, cfg);
++		ga_wr(ga.gcc, GA_RCG, ga_rd(ga.gcc, GA_RCG) | 1u);
++		if (!ga_wait_clear(ga.gcc, GA_RCG, 1u)) {
++			GA_LOG("SWEET GAUGE: RCG update timeout\n");
++			return false;
++		}
++	}
++	const uint32_t branches[] = {0x18004, 0x18008, 0x18144};
++	for (unsigned i = 0; i < 3; ++i) {
++		if (ga_wait_clear(ga.gcc, branches[i], 1u << 31)) {
++			continue;
++		}
++		uint32_t v = ga_rd(ga.gcc, branches[i]);
++		if (i < 2 && (v & 2u)) {
++			continue;               /* AHB branch in HW clock gating: not polled (Linux) */
++		}
++		GA_LOG("SWEET GAUGE: GCC branch %#x halted (%#x)\n", branches[i], v);
++		return false;
++	}
++	return true;
++}
++
++static void
++ga_abort(void)
++{
++	ga_wr(ga.se, SE_CTRL, 2);
++	bool done = false;
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (ga_rd(ga.se, SE_IRQ) & (1u << 5)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done || !ga_wait_clear(ga.se, SE_STATUS, 1u)) {
++		ga.dead = true;
++		GA_LOG("SWEET GAUGE: abort failed; stopping\n");
++	}
++	for (unsigned i = 0; i < 64 && (ga_rd(ga.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
++		(void)ga_rd(ga.se, SE_RX);
++	}
++	ga_wr(ga.se, SE_IRQ_CLR, 0xffffffffu);
++}
++
++/* one FIFO message: TX at most 3 bytes or RX at most 64 */
++static int
++ga_msg(const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
++{
++	if (ga.dead || nt > 3 || nr > 64 || (nt && nr) || (!nt && !nr)) {
++		return EIO;
++	}
++	ga.sent = ga.got = 0;
++	if (!ga_wait_clear(ga.se, SE_STATUS, 1u)) {
++		ga.dead = true;
++		return EBUSY;
++	}
++	ga_wr(ga.se, SE_IRQ_CLR, 0xffffffffu);
++	ga_wr(ga.se, SE_TX_WM, nt ? 1u : 0u);
++	ga_wr(ga.se, nr ? SE_RX_LEN : SE_TX_LEN, nr ? nr : nt);
++	ga_wr(ga.se, SE_CMD, ((nr ? 2u : 1u) << 27) | ((uint32_t)GA_ADDR << 9) | (stretch ? 4u : 0u));
++	int err = ETIMEDOUT;
++	for (unsigned i = 0; i < 20000; ++i) {
++		uint32_t irq = ga.irq_last = ga_rd(ga.se, SE_IRQ);
++		if (irq & SE_ERRORS) {
++			err = (irq & SE_NACK) ? ENXIO : EIO;
++			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
++				delay(1);
++				irq = ga_rd(ga.se, SE_IRQ);
++			}
++			if ((irq & SE_DONE) && !(ga_rd(ga.se, SE_STATUS) & 1u) &&
++			    !(ga_rd(ga.se, SE_TX_COUNT) & 0xfffffffu) && !(ga_rd(ga.se, SE_RX_COUNT) & 0x1ffffffu)) {
++				ga_wr(ga.se, SE_IRQ_CLR, irq);
++				return err;
++			}
++			break;
++		}
++		if (nt && !ga.sent && (irq & SE_TX_WM_IRQ)) {
++			uint32_t word = 0;
++			for (unsigned j = 0; j < nt; ++j) {
++				word |= (uint32_t)tx[j] << (8u * j);
++			}
++			ga_wr(ga.se, SE_TX, word);
++			ga.sent = nt;
++			ga_wr(ga.se, SE_TX_WM, 0);
++		}
++		uint32_t count = ga_rd(ga.se, SE_RX_COUNT) & 0x1ffffffu;
++		if (count > 16 || (nr && count > (nr - ga.got + 3u) / 4u)) {
++			err = EIO;
++			break;
++		}
++		while (count--) {
++			uint32_t word = ga_rd(ga.se, SE_RX);
++			for (unsigned j = 0; j < 4 && ga.got < nr; ++j) {
++				rx[ga.got++] = (uint8_t)(word >> (8u * j));
++			}
++		}
++		if (irq & SE_DONE) {
++			irq = ga_rd(ga.se, SE_IRQ);
++			if (irq & SE_ERRORS) {
++				continue;
++			}
++			ga_wr(ga.se, SE_IRQ_CLR, irq);
++			if (ga.got == nr && ga.sent == nt) {
++				return 0;
++			}
++			err = EIO;
++			break;
++		}
++		ga_wr(ga.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
++		delay(1);
++	}
++	ga_abort();
++	return err;
++}
++
++/* a 16-bit command: write the register, repeated start, read 2 bytes; retried once (the chip may be asleep) */
++static int
++ga_word(uint8_t reg, unsigned *val)
++{
++	int err = EIO;
++	for (unsigned attempt = 0; attempt < 2; ++attempt) {
++		uint8_t b[2] = {0, 0};
++		err = ga_msg(&reg, 1, NULL, 0, true);
++		err = err ? err : ga_msg(NULL, 0, b, 2, false);
++		if (!err) {
++			*val = (unsigned)b[0] | ((unsigned)b[1] << 8);
++			return 0;
++		}
++		delay(2000);
++	}
++	return err;
++}
++
++static bool
++ga_se_init(void)
++{
++	uint32_t fw = ga_rd(ga.se, SE_FW);
++	uint32_t tx = ga_rd(ga.se, SE_HW_TX), rx = ga_rd(ga.se, SE_HW_RX);
++	GA_LOG("SWEET GAUGE: se fw=%#x proto=%u status=%#x tx=%#x rx=%#x\n", fw, (fw >> 8) & 0xffu,
++	    ga_rd(ga.se, SE_STATUS), tx, rx);
++	if (((fw >> 8) & 0xffu) != 3u || (ga_rd(ga.se, 0x64) & 1u) ||
++	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u) {
++		GA_LOG("SWEET GAUGE: SE8 has no I2C protocol firmware loaded by the boot chain (proto %u); stopping\n",
++		    (fw >> 8) & 0xffu);
++		return false;
++	}
++	if (ga_rd(ga.se, SE_STATUS) & 0x1001u) {
++		GA_LOG("SWEET GAUGE: SE8 busy; stopping\n");
++		return false;
++	}
++	ga_wr(ga.se, 0xe18, 0);
++	ga_wr(ga.se, 0xe1c, 0);
++	ga_wr(ga.se, 0x644, 0);
++	ga_wr(ga.se, SE_IRQ_CLR, 0xffffffffu);
++	ga_wr(ga.se, 0x648, 0xffffffffu);
++	ga_wr(ga.se, SE_DMA, 0);
++	ga_wr(ga.se, 0x28, ga_rd(ga.se, 0x28) | 0x7fu);
++	ga_wr(ga.se, 0xe30, ga_rd(ga.se, 0xe30) | 0x0fu);
++	ga_wr(ga.se, 0x24, 0x7f);
++	ga_wr(ga.se, 0x20, 1);
++	ga_wr(ga.se, SE_CLK_SEL, ga.clk_sel);
++	ga_wr(ga.se, SE_MCLK, (7u << 4) | 1u);              /* 100 kHz from 19.2 MHz (DT qcom,clk-freq-out) */
++	ga_wr(ga.se, SE_SCL, (10u << 20) | (11u << 10) | 26u);
++	ga_wr(ga.se, 0x254, 0);
++	ga_wr(ga.se, 0x260, SE_PACK0);
++	ga_wr(ga.se, 0x264, SE_PACK1);
++	ga_wr(ga.se, 0x284, SE_PACK0);
++	ga_wr(ga.se, 0x288, SE_PACK1);
++	ga_wr(ga.se, SE_TX_WM, 0);
++	ga_wr(ga.se, 0x810, 0);
++	ga_wr(ga.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
++	ga_wr(ga.se, SE_IRQ_EN, SE_EVENTS);
++	return ga_rd(ga.se, 0x260) == SE_PACK0 && ga_rd(ga.se, 0x284) == SE_PACK0 &&
++	       !(ga_rd(ga.se, SE_TX_COUNT) & 0xfffffffu) && !(ga_rd(ga.se, SE_RX_COUNT) & 0x1ffffffu);
++}
++
++/* first use: map, clocks, SE; once (a failure is final until reboot). Called with ga_lock held. */
++static void
++ga_setup(void)
++{
++	ga.tried = true;
++	int on = 1;
++	(void)PE_parse_boot_argn("sweetgauge", &on, sizeof(on));
++	if (!on) {
++		ga.off = true;
++		GA_LOG("SWEET GAUGE: off (boot-arg sweetgauge=0)\n");
++		return;
++	}
++	ga.gcc = ga_map(GA_GCC_PA, 0x60000);
++	ga.se = ga_map(GA_SE_PA, 0x4000);
++	ga.north = ga_map(GA_NORTH_PA, GA_CFG(GA_SCL + 1));
++	if (ga.north) {
++		uint32_t sda = ga_rd(ga.north, GA_CFG(GA_SDA)), scl = ga_rd(ga.north, GA_CFG(GA_SCL));
++		for (unsigned pin = GA_SDA; pin <= GA_SCL; ++pin) {
++			uint32_t cfg = ga_rd(ga.north, GA_CFG(pin)) & ~0x3ffu;   /* func, pull, drive, oe */
++			ga_wr(ga.north, GA_CFG(pin), cfg | (2u << 2));          /* qup8, no pull, 2 mA, input */
++		}
++		GA_LOG("SWEET GAUGE: GPIO88/89 cfg %#x/%#x -> %#x/%#x, in %#x/%#x\n", sda, scl,
++		    ga_rd(ga.north, GA_CFG(GA_SDA)), ga_rd(ga.north, GA_CFG(GA_SCL)),
++		    ga_rd(ga.north, GA_CFG(GA_SDA) + 4u) & 1u, ga_rd(ga.north, GA_CFG(GA_SCL) + 4u) & 1u);
++	}
++	if (!ga.gcc || !ga.se || !ga.north || !ga_clocks() || !ga_se_init()) {
++		ga.dead = true;
++		return;
++	}
++	const uint8_t devtype[3] = {0x00, 0x01, 0x00};          /* Control(): subcommand DEVICE_TYPE */
++	unsigned type = 0;
++	int err = ga_msg(devtype, 3, NULL, 0, false);
++	delay(100);                                               /* OnePlus waits 66 us */
++	err = err ? err : ga_word(0x00, &type);
++	GA_LOG("SWEET GAUGE: device type %#x err %d (0x541 BQ27541, 0x421 BQ27411)\n", type, err);
++	if (err || (type != 0x0541u && type != 0x0421u)) {
++		/* not answered as expected: tell the two layouts apart by a plausible voltage (BQ27541 0x08, BQ27411 0x04) */
++		unsigned v541 = 0, v411 = 0, soc541 = 0;
++		int e1 = ga_word(0x08, &v541), e2 = ga_word(0x04, &v411), e3 = ga_word(0x2c, &soc541);
++		GA_LOG("SWEET GAUGE: probe: 0x08=%u (%d) 0x04=%u (%d) 0x2c=%u (%d)\n", v541, e1, v411, e2, soc541, e3);
++		if (!e1 && v541 >= 2800 && v541 <= 4600 && !e3 && soc541 <= 100) {
++			type = 0x0541u;
++		} else if (!e2 && v411 >= 2800 && v411 <= 4600) {
++			type = 0x0421u;
++		} else {
++			ga.dead = true;
++			GA_LOG("SWEET GAUGE: unknown gauge; not used\n");
++			return;
++		}
++		GA_LOG("SWEET GAUGE: using the %s layout\n", type == 0x0541u ? "BQ27541" : "BQ27411");
++	}
++	ga.type = type;
++	ga.ready = true;
++}
++
++int
++sweet_gauge_read(struct sweet_gauge *g)
++{
++	lck_mtx_lock(&ga_lock);
++	if (!ga.tried) {
++		ga_setup();
++	}
++	int err = ga.off ? ENOTSUP : (!ga.ready || ga.dead) ? ENODEV : 0;
++	unsigned t = 0, v = 0, f = 0, rm = 0, fcc = 0, ai = 0, cc = 0, soc = 0, dc = 0;
++	bool b411 = ga.type == 0x0421u;
++	err = err ? err : ga_word(b411 ? 0x0e : 0x12, &fcc);
++	err = err ? err : ga_word(0x3c, &dc);
++	err = err ? err : (b411 ? 0 : ga_word(0x2a, &cc));
++	err = err ? err : ga_word(b411 ? 0x1c : 0x2c, &soc);
++	err = err ? err : ga_word(b411 ? 0x0c : 0x10, &rm);
++	err = err ? err : ga_word(b411 ? 0x04 : 0x08, &v);
++	err = err ? err : ga_word(b411 ? 0x10 : 0x14, &ai);
++	err = err ? err : ga_word(b411 ? 0x02 : 0x06, &t);
++	err = err ? err : ga_word(b411 ? 0x06 : 0x0a, &f);
++	if (err != ga.err_last && err != ENOTSUP) {
++		printf("SWEET GAUGE: gauge at %#x: %s %d (irq %#x)\n", GA_ADDR, err ? "error" : "reading again after error",
++		    err, ga.irq_last);
++	}
++	ga.err_last = err;
++	if (err) {
++		if (err != ENOTSUP && err != ENODEV && ++ga.fails >= 12) {
++			ga.dead = true;                 /* an hour of failures: stop touching the bus */
++			GA_LOG("SWEET GAUGE: 12 failed readings; stopping\n");
++		}
++	} else {
++		ga.fails = 0;
++		g->fcc = fcc;
++		g->design = dc;
++		g->cycles = cc;
++		g->soc = soc;
++		g->remaining = rm;
++		g->mv = v;
++		g->ma = (int)(int16_t)ai;
++		g->decikelvin = (int)t;
++		g->flags = f;
++	}
++	lck_mtx_unlock(&ga_lock);
++	return err;
++}
++
++static int
++sysctl_sweet_gauge SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	struct sweet_gauge g = {};
++	char buf[1200];
++	int err = sweet_gauge_read(&g);
++	if (err) {
++		snprintf(buf, sizeof(buf), "error %d (irq %#x) last: %s", err, ga.irq_last, ga_why);
++	} else {
++		snprintf(buf, sizeof(buf), "%s fcc %u mAh design %u mAh health %u%% cycles %u soc %u%% remaining %u mAh "
++		    "%u mV %d mA %d.%d C flags %#x", ga.type == 0x0421u ? "BQ27411" : "BQ27541", g.fcc, g.design, g.design ? g.fcc * 100u / g.design : 0, g.cycles,
++		    g.soc, g.remaining, g.mv, g.ma, (g.decikelvin - 2732) / 10, ((g.decikelvin - 2732) % 10 + 10) % 10, g.flags);
++		size_t n = strlen(buf);                 /* 2026-11-27: the setup log too (the boot log scrolls away) */
++		snprintf(buf + n, sizeof(buf) - n, "\n%s", ga_why);
++	}
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gauge, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sysctl_sweet_gauge, "A", "BQ27541/BQ27411 battery gauge: a fresh reading");
++
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 954ade3..3bb8d04 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -69,6 +69,32 @@
+ #include <arm/caches_internal.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++/*
++ * 0180: ml_io_map's mappings come from io_submap, 8 MB on arm, and are permanent (unmapping one
++ * panics). Every stage mapped GPU/GMU/SMMU again (~3 MB in all); with 0180's gauge mappings the
++ * boot panicked in stage 10 ("kmem_alloc(io_submap, 262144) failed with 3", ios-gauge1). Same
++ * physical range and size: the mapping made the first time.
++ */
++static vm_offset_t
++gpu_io_map(vm_offset_t pa, vm_size_t size)
++{
++	static struct { vm_offset_t pa, va; vm_size_t size; } cache[24];
++	static unsigned used;
++	for (unsigned i = 0; i < used; i++) {
++		if (cache[i].pa == pa && cache[i].size >= size) {
++			return cache[i].va;
++		}
++	}
++	vm_offset_t va = ml_io_map(pa, size);
++	if (va && used < sizeof(cache) / sizeof(cache[0])) {
++		cache[used].pa = pa;
++		cache[used].size = size;
++		cache[used].va = va;
++		used++;
++	}
++	return va;
++}
+ extern kern_return_t thread_terminate(thread_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern int sweet_cmd_db_aux(const char *res, uint16_t *out, unsigned max, unsigned *count);
+@@ -231,7 +257,7 @@ gpu_checkpoint(const char *what)
+ static void
+ gpu_smmu_dump(void)
+ {
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	vm_offset_t smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	if (!smmu) {
+ 		printf("SWEET GPU: SMMU map failed\n");
+ 		return;
+@@ -303,7 +329,7 @@ gpu_stage2(vm_offset_t gcc, vm_offset_t gpucc)
+ 		return false;
+ 	}
+ 
+-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
+ 	if (!gmu) {
+ 		printf("SWEET GPU: GMU map failed\n");
+ 		return false;
+@@ -527,7 +553,7 @@ static const uint32_t gmu_sids[4] = {0x004u, 0x005u, 0x404u, 0x405u};
+ static bool
+ gpu_smmu_gmu_context(void)
+ {
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	vm_offset_t smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	if (!smmu) {
+ 		return false;
+ 	}
+@@ -638,8 +664,8 @@ gpu_hfi_table_init(void)
+ static bool
+ gpu_rpmh_init(vm_offset_t gmu)
+ {
+-	vm_offset_t pdc = ml_io_map(PDC_CFG_PA, 0x10000);
+-	vm_offset_t seq = ml_io_map(PDC_SEQ_PA, 0x10000);
++	vm_offset_t pdc = gpu_io_map(PDC_CFG_PA, 0x10000);
++	vm_offset_t seq = gpu_io_map(PDC_SEQ_PA, 0x10000);
+ 	if (!pdc || !seq) {
+ 		printf("SWEET GPU: PDC map failed\n");
+ 		return false;
+@@ -727,7 +753,7 @@ gpu_fw_tcm_load(vm_offset_t gmu)
+ static void
+ gpu_gmu_report(vm_offset_t gmu, const char *when)
+ {
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	vm_offset_t smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	printf("SWEET GPU: [%s] FW_INIT_RESULT %#x SYSRESET %#x GMU2HOST %#x AO_HOST %#x\n", when,
+ 	    rd(gmu, GMU_FW_INIT), rd(gmu, GMU_SYSRESET), rd(gmu, GMU_R(0x5192)), rd(gmu, GMU_R(0x9305)));
+ 	if (smmu) {
+@@ -744,7 +770,7 @@ gpu_gmu_report(vm_offset_t gmu, const char *when)
+ static bool
+ gpu_stage4(void)
+ {
+-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
+ 	if (!gmu || !gmu_fw) {
+ 		printf("SWEET GPU: stage 4 needs the GMU map and the firmware\n");
+ 		return false;
+@@ -925,7 +951,7 @@ arc_vote(const uint16_t *pri, unsigned np, const uint16_t *sec, unsigned ns, uns
+ static bool
+ gpu_stage5(void)
+ {
+-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
+ 	if (!gmu) {
+ 		return false;
+ 	}
+@@ -1030,8 +1056,8 @@ gpu_stage5(void)
+ static bool
+ gpu_stage6(void)
+ {
+-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
+-	vm_offset_t gpucc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
++	vm_offset_t gpucc = gpu_io_map(GPUCC_PA, GPUCC_SIZE);
+ 	if (!gmu || !gpucc) {
+ 		return false;
+ 	}
+@@ -1068,7 +1094,7 @@ gpu_stage6(void)
+ 		printf("SWEET GPU: GX not powered: GPU registers not read\n");
+ 		return false;
+ 	}
+-	vm_offset_t gpu = ml_io_map(GPU_PA, GPU_SIZE);
++	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
+ 	if (!gpu) {
+ 		return false;
+ 	}
+@@ -1276,7 +1302,7 @@ gpu_mem_setup(void)
+ static bool
+ gpu_smmu_gpu_context(void)
+ {
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	vm_offset_t smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	if (!smmu) {
+ 		return false;
+ 	}
+@@ -1313,8 +1339,8 @@ gpu_smmu_gpu_context(void)
+ static bool
+ gpu_stage7(void)
+ {
+-	vm_offset_t gpu = ml_io_map(GPU_PA, GPU_SIZE);
+-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
++	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
+ 	if (!gpu || !gmu) {
+ 		return false;
+ 	}
+@@ -1419,7 +1445,7 @@ pkt7(uint32_t opcode, uint32_t cnt)
+ static void
+ gpu_cp_report(vm_offset_t gpu, const char *when)
+ {
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	vm_offset_t smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	flush_dcache64((addr64_t)(gpumem + GPUMEM_SHADOW), 0x1000u, FALSE);
+ 	printf("SWEET GPU: [%s] SQE_CNTL %#x RBBM_STATUS %#x INT_0 %#x CP_INT %#x CP_HW_FAULT %#x\n",
+ 	    when, grd(gpu, 0x808), grd(gpu, 0x210), grd(gpu, 0x201), grd(gpu, 0x823), grd(gpu, 0x821));
+@@ -1436,7 +1462,7 @@ gpu_cp_report(vm_offset_t gpu, const char *when)
+ static bool
+ gpu_stage8(void)
+ {
+-	vm_offset_t gpu = ml_io_map(GPU_PA, GPU_SIZE);
++	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
+ 	if (!gpu) {
+ 		return false;
+ 	}
+@@ -1647,7 +1673,7 @@ gpu_zap_load(void)
+ 		return false;
+ 	}
+ 	uint32_t mem_reloc = reloc ? min_a : (uint32_t)zap_mem_pa;
+-	vm_offset_t meta = ml_io_map(ZAP_META_PA, ZAP_META_SIZE);
++	vm_offset_t meta = gpu_io_map(ZAP_META_PA, ZAP_META_SIZE);
+ 	if (!meta) {
+ 		return false;
+ 	}
+@@ -1710,7 +1736,7 @@ static bool
+ gpu_stage9(void)
+ {
+ 	printf("SWEET GPU: stage 9: zap shader + leave secure mode\n");
+-	vm_offset_t gpu = ml_io_map(GPU_PA, GPU_SIZE);
++	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
+ 	if (!gpu) {
+ 		return false;
+ 	}
+@@ -1770,7 +1796,7 @@ gpu_stage9(void)
+ static bool
+ gpu_stage10(void)
+ {
+-	vm_offset_t gpu = ml_io_map(GPU_PA, GPU_SIZE);
++	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
+ 	if (!gpu || !gpumem) {
+ 		return false;
+ 	}
+@@ -1802,7 +1828,7 @@ gpu_stage10(void)
+ 		printf("SWEET GPU: map %#llx -> PTE %#llx\n", (unsigned long long)maps[i].va,
+ 		    (unsigned long long)l3[(maps[i].va >> 12) & 0x1ffu]);
+ 	}
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	vm_offset_t smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	if (smmu) {
+ 		wr(smmu, SMMU_CB1 + 0x618, 0);                /* TLBIALL */
+ 		wr(smmu, SMMU_CB1 + 0x7f0, 0);                /* TLBSYNC */
+@@ -2628,8 +2654,8 @@ RedwoodGPUStart(void)
+ static void
+ gpu_backend_start(void)
+ {
+-	be_gpu = ml_io_map(GPU_PA, GPU_SIZE);
+-	be_smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	be_gpu = gpu_io_map(GPU_PA, GPU_SIZE);
++	be_smmu = gpu_io_map(SMMU_PA, SMMU_SIZE);
+ 	be_wptr = grd((vm_offset_t)be_gpu, 0x807);
+ 	be_seqno = 0;
+ 	/* fence page at GVA_FENCEMEM */
+@@ -2710,9 +2736,9 @@ gpu_thread(void *arg, wait_result_t result)
+ 	printf("SWEET GPU: Adreno 640 stage 1 (read-only) in %u s\n", delay_s);
+ 	gpu_wait_ms(delay_s * 1000u);
+ 
+-	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
+-	vm_offset_t gpucc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
+-	vm_offset_t qfprom = ml_io_map(QFPROM_PA, QFPROM_SIZE);
++	vm_offset_t gcc = gpu_io_map(GCC_PA, GCC_SIZE);
++	vm_offset_t gpucc = gpu_io_map(GPUCC_PA, GPUCC_SIZE);
++	vm_offset_t qfprom = gpu_io_map(QFPROM_PA, QFPROM_SIZE);
+ 	if (!gcc || !gpucc || !qfprom) {
+ 		printf("SWEET GPU: MMIO mapping failed\n");
+ 		goto out;
+@@ -2892,7 +2918,7 @@ gpu_gov_start(void)
+ 	if (!on || gpu_gov_ms == 0) {
+ 		return;
+ 	}
+-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
+ 	if (!gmu) {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 6df0c9b..c380ddf 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -24,6 +24,12 @@
+  * fast charge current is raised to 2000 mA (0.5 C of 4000 mAh) where it is lower. The float voltage
+  * is only logged; the charger's own JEITA and AICL stay in charge. Registers: smb5-reg.h of the
+  * OnePlus SM8150 kernel.
++ *
++ * 0180: the battery's own gauge, the BQ27541/BQ27411 at I2C 0x55 (bsd/dev/sweet_gauge.c, after Project
++ * Relish, MIT), read every poll: its temperature replaces the 25 C stand-in (the FG's 0x4150/0x4151 read
++ * 00 00 on this phone), its learned full charge capacity becomes MaxCapacity / AppleRawMaxCapacity /
++ * NominalChargeCapacity, its design capacity DesignCapacity and its cycle count CycleCount. Only values
++ * that look plausible are used; a failed read keeps the last good ones. The percentage stays the FG's.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -37,6 +43,12 @@
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
++/* bsd/dev/sweet_gauge.c (0180) */
++struct sweet_gauge {
++	unsigned fcc, design, remaining, cycles, soc, mv, flags;
++	int ma, decikelvin;
++};
++extern "C" int sweet_gauge_read(struct sweet_gauge *g);
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -53,6 +65,10 @@ private:
+ 	int fLastMode, fKind;           /* sweetbattery: 1 PM6150, 2 PM8150B */
+ 	unsigned fDesign, fPolls;       /* design capacity (mAh); polls so far */
+ 	unsigned fTemperature;          /* centidegrees C */
++	bool fGaugeOK, fGaugeTempOK;    /* 0180: BQ27541 capacities / temperature usable */
++	unsigned fGaugeFcc, fGaugeDesign, fCycles, fGaugeTemp, fGaugeSoc;
++	int fGaugeErr;
++	void pollGauge(void);
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -106,6 +122,10 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fDesign = 5020;
+ 	fPolls = 0;
+ 	fTemperature = 2500;
++	fGaugeOK = fGaugeTempOK = false;
++	fGaugeFcc = fGaugeDesign = fCycles = fGaugeTemp = 0;
++	fGaugeSoc = 1000;
++	fGaugeErr = -1;
+ 	return true;
+ }
+ 
+@@ -135,11 +155,13 @@ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (fDesign). powerd computes C*100/M. */
+-	const unsigned capacity = (fDesign * percent + 50u) / 100u;
++	/* Use consistent mAh units. powerd computes C*100/M. 0180: M is the gauge's full charge capacity. */
++	const unsigned maxCap = fGaugeOK ? fGaugeFcc : fDesign;
++	const unsigned design = fGaugeOK ? fGaugeDesign : fDesign;
++	const unsigned capacity = (maxCap * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(fDesign);
++	setMaxCapacity(maxCap);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -149,19 +171,21 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+ 	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
+-	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
++	setCycleCount(fGaugeOK ? fCycles : 0);     /* 0180: the gauge's count; 0 without it */
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", fDesign);
+-	putNumber("DesignCapacity", fDesign);
++	putNumber("AppleRawMaxCapacity", maxCap);
++	putNumber("NominalChargeCapacity", maxCap);
++	putNumber("DesignCapacity", design);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; 25 C unless measured (fKind 2). */
+ 	putNumber("Temperature", fTemperature);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", fTemperature == 2500);
++	putBool("SweetBatteryTemperatureEstimated", fTemperature == 2500 && !fGaugeTempOK);
++	putBool("SweetBatteryGauge", fGaugeOK);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -171,7 +195,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, fDesign, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, maxCap, mv, (UInt32)ma, fGaugeOK ? fCycles : 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -290,7 +314,10 @@ SweetBattery::pollFuelGauge(void)
+ 		ma = (int)(-((int64_t)signedRaw * 488281) / 1000000);
+ 	}
+ 	fTemperature = 2500;
+-	if (!sweet_spmi_read(2, 0x4150, &tlo) && !sweet_spmi_read(2, 0x4151, &thi)) {
++	pollGauge();
++	if (fGaugeTempOK) {
++		fTemperature = fGaugeTemp;
++	} else if (!sweet_spmi_read(2, 0x4150, &tlo) && !sweet_spmi_read(2, 0x4151, &thi)) {
+ 		int kelvin4 = (int)(((unsigned)(thi & 7u) << 8) | tlo);
+ 		int centi = kelvin4 * 25 - 27315;
+ 		if (centi >= 0 && centi <= 7000) {     /* below 0 C: left at 25 C */
+@@ -309,6 +336,48 @@ SweetBattery::pollFuelGauge(void)
+ 	publish(percent, mv, ma, external, capable, charging, full, true, currentValid);
+ }
+ 
++/* 0180: the BQ27541/BQ27411 (header comment); called from pollFuelGauge, every 30 s. */
++void
++SweetBattery::pollGauge(void)
++{
++	struct sweet_gauge g = {};
++	int err = sweet_gauge_read(&g);
++	if (err != fGaugeErr) {
++		if (err) {
++			IOLog("SWEET BATTERY: gauge not read (error %d); %s\n", err,
++			    fGaugeOK ? "last good values kept" : "PMIC values and 25 C stand-in");
++		}
++		fGaugeErr = err;
++	}
++	if (err) {
++		fGaugeTempOK = false;
++		return;
++	}
++	/* 0.1 K; plausible battery temperatures only (-20..70 C) */
++	int centi = (g.decikelvin - 2732) * 10;
++	fGaugeTempOK = g.decikelvin > 0 && centi >= -2000 && centi <= 7000;
++	if (fGaugeTempOK) {
++		fGaugeTemp = centi < 0 ? 0u : (unsigned)centi;  /* the property is unsigned: below 0 C shows 0 */
++	}
++	bool ok = g.design >= 1000 && g.design <= 10000 && g.fcc >= g.design / 4u &&
++	    g.fcc <= g.design + g.design / 5u && g.cycles < 10000;
++	if (ok && (!fGaugeOK || g.fcc != fGaugeFcc || g.cycles != fCycles || g.soc != fGaugeSoc || fPolls % 120 == 0)) {
++		IOLog("SWEET BATTERY: gauge: full charge %u of %u mAh (%u%%), %u cycles, %d.%d C, gauge %u%% %umV %dmA "
++		    "flags %#x\n", g.fcc, g.design, (g.fcc * 100u + g.design / 2u) / g.design, g.cycles, centi / 100,
++		    (centi < 0 ? -centi : centi) / 10 % 10, g.soc, g.mv, g.ma, g.flags);
++	} else if (!ok && (fGaugeOK || fPolls % 120 == 0)) {
++		IOLog("SWEET BATTERY: gauge values not plausible: fcc %u design %u cycles %u; not used\n",
++		    g.fcc, g.design, g.cycles);
++	}
++	if (ok) {
++		fGaugeFcc = g.fcc;
++		fGaugeDesign = g.design;
++		fCycles = g.cycles;
++		fGaugeSoc = g.soc;
++		fGaugeOK = true;
++	}
++}
++
+ /* 0167: the attached source's input current limit (the header comment). */
+ void
+ SweetBattery::configureCharging(void)
