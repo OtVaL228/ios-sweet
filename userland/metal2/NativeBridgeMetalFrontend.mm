@@ -552,6 +552,7 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic) uint32_t commitIndex;
 @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
 @property(nonatomic,strong) NSMutableSet *surfaces;
+@property(nonatomic,strong) NSMutableSet *rotatedShadows;   // landscape stand-ins rendered into (rotatedSurfaceTexture)
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
 @property(nonatomic,strong) NSMutableSet *resourceOwners;
@@ -819,11 +820,87 @@ static void waitForResource(id resource) {
 - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
 @end
 
+// 2026-12-12: CoreAnimation's framebuffer while a landscape app is in front (Minecraft: black screen). backboardd asks for
+// its portrait framebuffer surfaces (1125x2436, 4608 bytes a row) as 2436x1125 textures: Apple's driver gives a texture
+// whose texels land rotated in the surface. The runtime cannot ("texture over buffer refused: RowPitch 4608 < 9744"), so
+// CA had nowhere to draw. Instead it gets a landscape texture of our own (the "shadow", which keeps what CA drew, so loads
+// and partial redraws work); every command buffer that rendered into it ends with one full-screen pass that turns it into
+// the surface (a portrait texture over the surface). Counter-clockwise by default; `touch /var/local/sweet-rotate-cw`
+// turns it the other way, `touch /var/local/sweet-norotate` refuses as before (read when a shadow is made).
+// From Project Relish's iOS 16 SweetMetal2 (0196, MIT); the shader (rotate.metal) is precompiled here, our device has no
+// source compiler.
+#include "rotate_metallib.h"
+static std::atomic<uint64_t> gRotations{0};
+static id<MTLRenderPipelineState> rotationPipeline(MTLPixelFormat format,unsigned mode) {
+ static std::mutex lock;static NSMutableDictionary *pipelines;static id<MTLLibrary> library;static bool failed;
+ std::lock_guard<std::mutex> guard(lock);
+ if(!pipelines)pipelines=[NSMutableDictionary dictionary];
+ NSNumber *key=@((uint64_t)format*2+mode);
+ if(id state=pipelines[key])return state;
+ if(failed)return nil;
+ NSError *error=nil;
+ if(!library){
+  dispatch_data_t data=dispatch_data_create(kRotationMetallib,kRotationMetallib_len,nullptr,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  library=[(id<MTLDevice>)gDeviceObject newLibraryWithData:data error:&error];
+  if(!library){failed=true;NBLOG(@"native-metal: rotated framebuffer: the turning shader does not load: %@",error);return nil;}
+ }
+ MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
+ d.label=@"sweet rotated framebuffer";
+ d.vertexFunction=[library newFunctionWithName:@"rot_v"];
+ d.fragmentFunction=[library newFunctionWithName:mode?@"rot_ccw":@"rot_cw"];
+ d.colorAttachments[0].pixelFormat=format;
+ id<MTLRenderPipelineState> state=d.vertexFunction && d.fragmentFunction?
+  [(id<MTLDevice>)gDeviceObject newRenderPipelineStateWithDescriptor:d error:&error]:nil;
+ if(!state){NBLOG(@"native-metal: rotated framebuffer: no pipeline for format %lu: %@",(unsigned long)format,error);return nil;}
+ pipelines[key]=state;
+ return state;
+}
+// The shadow a texture is, or is a view of (nil: none).
+static NBTexture *rotationShadowOf(id t) {
+ for(int depth=0;t && depth<4;depth++){
+  if(![t isKindOfClass:[NBTexture class]])return nil;
+  if(objc_getAssociatedObject(t,"rotPortrait"))return (NBTexture *)t;
+  t=[(NBTexture *)t parent];
+ }
+ return nil;
+}
+static id<MTLTexture> rotatedSurfaceTexture(id device,MTLTextureDescriptor *d,IOSurfaceRef surface) {
+ if(access("/var/local/sweet-norotate",F_OK)==0)return nil;
+ const unsigned mode=access("/var/local/sweet-rotate-cw",F_OK)==0?0:1;
+ static std::mutex lock;static NSMutableDictionary *shadows;static std::atomic<uint32_t> said{0};
+ std::lock_guard<std::mutex> guard(lock);
+ if(!shadows)shadows=[NSMutableDictionary dictionary];
+ NSString *key=[NSString stringWithFormat:@"%u:%lu:%lux%lu",IOSurfaceGetID(surface),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height];
+ if(NBTexture *shadow=shadows[key]){
+  NBTexture *portrait=objc_getAssociatedObject(shadow,"rotPortrait");
+  if(portrait && IOSurfaceGetBaseAddress(portrait.surface)==IOSurfaceGetBaseAddress(surface) &&
+     [objc_getAssociatedObject(shadow,"rotMode") unsignedIntValue]==mode)return (id<MTLTexture>)shadow;
+  [shadows removeObjectForKey:key];
+ }
+ if(!rotationPipeline(d.pixelFormat,mode))return nil;
+ MTLTextureDescriptor *pd=[d copy];pd.width=d.height;pd.height=d.width;pd.usage=d.usage|MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+ id<MTLTexture> portrait=[(id<MTLDevice>)device newTextureWithDescriptor:pd iosurface:surface plane:0];
+ if(![(id)portrait isKindOfClass:[NBTexture class]]){NBLOG(@"native-metal: rotated framebuffer: surface %#x refused even the right way up",IOSurfaceGetID(surface));return nil;}
+ MTLTextureDescriptor *sd=[d copy];sd.storageMode=MTLStorageModePrivate;sd.usage=d.usage|MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+ id<MTLTexture> made=[(id<MTLDevice>)device newTextureWithDescriptor:sd];
+ if(![(id)made isKindOfClass:[NBTexture class]]){NBLOG(@"native-metal: rotated framebuffer: no %lux%lu texture of our own",(unsigned long)d.width,(unsigned long)d.height);return nil;}
+ NBTexture *shadow=(NBTexture *)made;
+ shadow.surface=(IOSurfaceRef)CFRetain(surface);    // what CA asked for: -iosurface answers it
+ objc_setAssociatedObject(shadow,"rotPortrait",portrait,OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(shadow,"rotMode",@(mode),OBJC_ASSOCIATION_RETAIN);
+ if(shadows.count>=8)[shadows removeAllObjects];
+ shadows[key]=shadow;
+ if(said.fetch_add(1)<16)
+  NBLOG(@"native-metal: rotated framebuffer: surface %#x %zux%zu asked as %lux%lu fmt %lu: a landscape texture of ours, turned %s into the surface",
+   IOSurfaceGetID(surface),IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),(unsigned long)d.width,(unsigned long)d.height,
+   (unsigned long)d.pixelFormat,mode?"counter-clockwise":"clockwise");
+ return (id<MTLTexture>)shadow;
+}
 static void completed(void *context);
 static void scheduled(void *context);
 @implementation NBCommandBuffer
 - (instancetype)init {
- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+ if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_rotatedShadows=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
  if(self)createdUs=nowUs();
  return self;
 }
@@ -915,6 +992,7 @@ static void scheduled(void *context);
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
   NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+  if(NBTexture *shadow=rotationShadowOf(texture))[_rotatedShadows addObject:shadow];   // rotated framebuffer
   [_resourceOwners addObject:texture];
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   return true;
@@ -1005,6 +1083,24 @@ static void scheduled(void *context);
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+ if(_rotatedShadows.count && !self.encodeFailure){   // what CA drew in landscape, into the portrait surface
+  NSArray *shadows=[_rotatedShadows allObjects];[_rotatedShadows removeAllObjects];
+  for(NBTexture *shadow in shadows){
+   NBTexture *portrait=objc_getAssociatedObject(shadow,"rotPortrait");
+   id<MTLRenderPipelineState> state=rotationPipeline(shadow.pixelFormat,[objc_getAssociatedObject(shadow,"rotMode") unsignedIntValue]);
+   if(!portrait || !state)continue;
+   MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+   rp.colorAttachments[0].texture=(id<MTLTexture>)portrait;rp.colorAttachments[0].loadAction=MTLLoadActionDontCare;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+   id<MTLRenderCommandEncoder> encoder=[(id<MTLCommandBuffer>)self renderCommandEncoderWithDescriptor:rp];
+   if(!encoder)break;
+   [encoder setRenderPipelineState:state];
+   [encoder setFragmentTexture:(id<MTLTexture>)shadow atIndex:0];
+   [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   [encoder endEncoding];
+   const uint64_t n=++gRotations;
+   if(n<=3 || n%600==0)NBLOG(@"native-metal: rotated framebuffer: turn %llu into surface %#x",(unsigned long long)n,IOSurfaceGetID(portrait.surface));
+  }
+ }
  self.committed=YES;
  self.committedUs=nowUs();
  {
@@ -1513,6 +1609,9 @@ static char sweetMemoryOwnerKey;
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer)return nil;
  NBTexture *texture=(uint64_t)d.pixelFormat>=500 && (uint64_t)d.pixelFormat<=545?
   surfaceYCbCrTexture(buffer,d,surface,plane,planes,at-(uintptr_t)base,row):textureOnBuffer(buffer,d,at-(uintptr_t)base,row,true);
+ if(!texture && planes<=1 && plane==0 && d.width==IOSurfaceGetHeight(surface) && d.height==IOSurfaceGetWidth(surface) && d.width!=d.height){
+  if(id<MTLTexture> rotated=rotatedSurfaceTexture(self,d,surface))return rotated;   // landscape view of a portrait surface
+ }
  if(!texture){const uint32_t f=IOSurfaceGetPixelFormat(surface);
   NBLOG(@"native-metal: surface %#x '%c%c%c%c' %zux%zu plane %lu: format %lu %lux%lu, row %zu refused",IOSurfaceGetID(surface),
    (char)(f>>24),(char)(f>>16),(char)(f>>8),(char)f,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),

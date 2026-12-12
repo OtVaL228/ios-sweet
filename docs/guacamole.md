@@ -731,6 +731,13 @@ userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /u
   Bundle backup: /System/Library/Extensions/SweetMetal2.bundle.pre-blitdesc. Relish's iOS 16 frontend
   (relish-userland/ios/metal2) is ~1000 lines ahead of ours but needs three bridge functions ours lacks
   (nmb_render_set_{color,depth,stencil}_store_action).
+- Landscape apps: black screen. backboardd asked for its portrait framebuffer surfaces (1125x2436, row 4608) as
+  2436x1125 textures, refused ("RowPitch 4608 < 9744", ~7000 times a run). Now (Relish's 0196 rotatedSurfaceTexture,
+  MIT) it gets a landscape texture of ours, and each command buffer that drew into it ends with a full-screen pass
+  that turns it counter-clockwise into the surface (`touch /var/local/sweet-rotate-cw` / `sweet-norotate`, read when
+  a shadow is made). The turning shader is userland/metal2/rotate.metal, precompiled into rotate_metallib.h (our
+  device has no MSL source compiler; build.sh regenerates it when Xcode's Metal Toolchain is installed). Phone:
+  "rotated framebuffer: turn N into surface 0x39c", Minecraft running (434 % CPU).
 
 ## Files app
 
