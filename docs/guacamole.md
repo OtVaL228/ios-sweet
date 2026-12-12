@@ -71,6 +71,11 @@ as coming from a device tree (DT) or Linux.
   `research/gpu/fw/{a640_gmu.bin,a630_sqe.fw,a640_zap.mdt,.b00-.b02}`;
   `mkadt.py --guacamole` puts them in ADT `/sweet-gpu`.
 
+- Kernel log over SSH on the live phone: `ssh -i ~/.ssh/ios_sweet_ed25519 root@<phone> /var/local/kmsg [PATTERN]`
+  (userland/jb/kmsg.c, proc_kmsgbuf; there is no dmesg in the bootstrap). The buffer is 128 KB and SWEET AKS
+  lines fill it within minutes: boot with `msgbuf=1048576` (XNU's own boot-arg, 1 MB maximum) to keep the boot.
+  Never dd /dev/rufsroot0 on a running iOS (kernel down); the persistent log is read from TWRP.
+
 ## Board facts
 
 - SoC-level addresses are identical to SM7150: GIC 0x17a00000/0x17a60000, UFS
