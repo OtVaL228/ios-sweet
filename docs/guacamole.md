@@ -699,6 +699,26 @@ Phone (ios-chg1): plug/unplug seen within the second, the bolt "almost at once".
 Still to take from there: direct pmem for adspd/btd,
 their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 
+## Games: OpenGL ES on ANGLE (2026-12-12)
+
+OpenGL ES apps get ANGLE (Google's GLES 1/2/3 on Vulkan, BSD) on our Turnip, without Metal or Apple's GL-on-Metal
+renderer, as Project Relish does (their userland/gpu files, MIT, in userland/gpu/angle/; their eagl.c is newer than
+userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /usr/lib/angle/, backboardd untouched.
+- ANGLE build (../angle-work, ~3 GB after trimming): depot_tools; `git clone --depth 1` angle at
+  userland/gpu/angle/ANGLE_COMMIT; `python3 scripts/bootstrap.py; gclient sync --no-history --shallow`; delete
+  third_party/{VK-GL-CTS,dawn,SwiftShader,llvm,catapult,rust-toolchain}, tools/{skia_goldctl,luci-go} (~9 GB);
+  `git apply userland/gpu/angle/angle-ios-sweet.patch` (Turnip dlopened directly as libvulkan: SweetMetal2.bundle/
+  libvulkan_freedreno.dylib or $ANGLE_VULKAN_LIBRARY, and no Khronos loader on iOS); args.gn from userland/gpu/angle;
+  `buildtools/mac/gn gen out/ios; ninja -C out/ios libGLESv2 libEGL` (~3 min). Then userland/gpu/angle/build.sh.
+- Phone: `DYLD_INSERT_LIBRARIES=/usr/lib/angle/libsweet-glapp.dylib /var/local/bin/glprobe -n`: "OpenGL ES 3.2
+  (ANGLE 2.1.1)", renderer "ANGLE (Qualcomm, Vulkan 1.3.354 (Turnip Adreno (TM) 640 (0x06040001)))", read back
+  255 128 64 255. Logs to /var/local/gl.log when it exists (writable by the app).
+- Per app: `tools/angle-app.sh /path/NAME.app` (PHONE=addr) inserts /usr/lib/angle/libsweet-glapp.dylib, re-signs with
+  the binary's own entitlements (or ENTS=), keeps EXECUTABLE.pre-angle; `--undo`. EXTRA_DYLIBS=/usr/lib/libsweet-
+  skquiet.dylib answers an App Store receipt refresh as cancelled (Relish: Balatro crashed on the sign-in sheet).
+- Relish's notes: a process with a Metal device cannot also open ANGLE's Vulkan device (GL games do not open Metal);
+  frames are read back into the layer's IOSurface at each present (glReadPixels): correct, not zero-copy.
+
 ## Files app
 
 On My iPhone is FileProvider's LocalStorage domain on FPFS, which iOS 16

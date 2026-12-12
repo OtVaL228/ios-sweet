@@ -27,6 +27,10 @@ codesign -f -s - --entitlements sysapps/entitlements.plist out/sweet-sysapps
 build sweet-fs fsutil/sweet-fs.c -framework CoreFoundation
 build hfsgrow fsutil/hfsgrow.c
 build sweet-lpm jb/sweet-lpm.c  # Low Power Mode -> kern.sweet_lowpower (job com.sweet.lpm, xnu 0183)
+# OpenGL ES test (glprobe -n: no Metal device first) and an app's App Store receipt refresh answered as cancelled
+# (skquiet), both from Project Relish (MIT); ANGLE itself: gpu/angle/build.sh
+build glprobe jb/glprobe.m -fobjc-arc -framework Foundation -framework Metal -framework OpenGLES -framework IOKit -Wno-deprecated-declarations
+build libsweet-skquiet.dylib jb/skquiet.m -fobjc-arc -dynamiclib -install_name /usr/lib/libsweet-skquiet.dylib -framework Foundation -Wl,-not_for_dyld_shared_cache
 build kmsg jb/kmsg.c        # kernel message buffer over SSH (/var/local/kmsg [PATTERN])
 # Wi-Fi: ios-flame's wland (userland/wland/README.md): modem + WLFW + WCN3990 radio from userland over /dev/pmem
 (cd wland && $CC -Wno-unused-parameter -o ../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
