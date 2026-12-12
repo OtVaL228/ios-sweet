@@ -687,7 +687,16 @@ under 17 ms per 5 s before, 20-25/s with 1-2 after; A76 averages while scrolling
 (one sample each, scrolling not controlled). Relish's QoS placement not taken: 0156 already puts every non-perf
 thread (below user-initiated) on an idle A55 first.
 
-Still to take from there: charger seen within 1 s, direct pmem for adspd/btd,
+0184, charger within 1 s (after Relish's xnu12377-charger-1s.diff, MIT): SweetBattery's timer runs every second and
+reads only USBIN present (SMB5 0x1310 bit 4); a change runs the full poll at once and again 3 s later ("SWEET
+BATTERY: charger attached/removed"), otherwise the full poll every 30 s as before (was: up to 30 s for the bolt).
+Phone (ios-chg1): plug/unplug seen within the second, the bolt "almost at once".
+- Heat right after a boot (ios-chg1, user: "very hot at idle"): battery 47-48 C at boot (charging at 2 A after
+  several reboots), then for ~3 min after boot trustd 65 %, accessoryupdaterd 32 %, searchd, mobileassetd (iOS's
+  post-boot work) with the A55s 40-50 % busy at 1.8 GHz. Five minutes in: A55s 7-12 %, clocks at the bottom rows,
+  513-658 mA out, battery 43.8 -> 42.7 C in a minute. The gauge (0180) is what makes the battery temperature visible.
+
+Still to take from there: direct pmem for adspd/btd,
 their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 
 ## Files app
