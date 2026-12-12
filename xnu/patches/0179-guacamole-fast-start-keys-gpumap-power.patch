@@ -195,10 +195,10 @@ index 252da28..e4f1cec 100644
  		if (slider_mode) {
  			slider_poll();
 diff --git a/bsd/dev/sweet_rtc.c b/bsd/dev/sweet_rtc.c
-index e5257ef..c771d54 100644
+index e5257ef..2a4455e 100644
 --- a/bsd/dev/sweet_rtc.c
 +++ b/bsd/dev/sweet_rtc.c
-@@ -133,4 +133,90 @@ sweet_rtc_init(void)
+@@ -133,4 +133,91 @@ sweet_rtc_init(void)
  		clock_set_calendar_microtime((clock_sec_t)now, 0);
  	}
  }
@@ -214,7 +214,8 @@ index e5257ef..c771d54 100644
 + * CTL type 4 = SHUTDOWN, bit 7 on.
 + * Restart lands in fastboot by default (PON_SOFT_RB_SPARE 0x88f [7:1] = 2, as the shim's
 + * reboot-to-bootloader): this kernel only ever runs from `fastboot boot`.
-+ * sweetrestart=0: a plain reset (ABL boots the boot partition). sweetpower=0: as before.
++ * sweetrestart=0: a plain reset (ABL boots the boot partition). sweethalt=0: as before
++ * (not sweetpower: that is sweet_cpufreq.c's power census interval).
 + * Only a requested halt/restart is handled; panics keep their screen (-1).
 + */
 +extern int (*PE_halt_restart)(unsigned int type);
@@ -280,7 +281,7 @@ index e5257ef..c771d54 100644
 +sweet_power_init(void)
 +{
 +	uint32_t on = 1;
-+	(void)PE_parse_boot_argn("sweetpower", &on, sizeof(on));
++	(void)PE_parse_boot_argn("sweethalt", &on, sizeof(on));
 +	(void)PE_parse_boot_argn("sweetrestart", &sweet_restart_bl, sizeof(sweet_restart_bl));
 +	if (on && PE_halt_restart == NULL) {
 +		PE_halt_restart = sweet_halt_restart;

@@ -632,7 +632,7 @@ The fork moved to github.com/project-relish (MIT; xnu-12377, iOS 27 / macOS 27, 
 - Power off / restart from iOS: PE_halt_restart was never set (iOS stopped at "MACH Reboot"). Now PSCI
   SYSTEM_OFF / SYSTEM_RESET (bsd/dev/sweet_rtc.c). Unlike the fork, power off first sets PS_HOLD to
   SHUTDOWN (0x85b=0, 0x85a=4, 0x85b=0x80, fixed values, as shim/charger.c), since ABL leaves warm reset.
-  Restart goes to fastboot (PON spare 0x88f = 2<<1); sweetrestart=0 plain reset, sweetpower=0 off.
+  Restart goes to fastboot (PON spare 0x88f = 2<<1); sweetrestart=0 plain reset, sweethalt=0 off (sweetpower is the power census interval).
   sweet_spmi.c may now read/write only those three PON registers on SID 0.
 
 Still to take from there: the BQ27541/BQ27411 gauge at I2C 0x55 (temperature, capacities, health),
