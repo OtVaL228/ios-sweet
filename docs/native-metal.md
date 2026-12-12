@@ -71,6 +71,15 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   "no linear 2436x1125 texture of format 80 at 0, rows 9984 bytes apart" (its CAMetalLayer drawables' IOSurfaces);
   5 "texture type 5 is not supported yet" (cube); 3 "missing or foreign blit texture". These are the work list.
 
+- Same day, later: (1) the drawables' textures: freedreno pads a linear layout's height to 4 rows (GMEM 16x4 stores),
+  so 2436x1125 needed 1128 rows > the IOSurface; Mesa patch 0016 (userland/metal2/relish-mesa-0016-*.patch, also in
+  relish-gpu/patches/mesa) takes it when the real rows fit and the padding is <= 3 rows, and relish-metal processes
+  render in sysmem (the dispatch sets FD_MESA_DEBUG=sysmem). (2) Visibility results: the dispatch strips the pass's
+  buffer and writes "visible" at each enabled query offset (no occlusion culling, nothing hidden). Next refusal (every
+  frame): "setDepthBias: depth bias is not supported yet" (nmb_render_set_depth_bias, a stub); then cube textures
+  (type 5). Also: while Minecraft runs, SweetSurface refuses its 11 MB drawables with kIOReturnNoMemory (0xe00002bd)
+  after a while: look for a surface leak. relish-metal at this point: Minecraft runs, every drawable dropped.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

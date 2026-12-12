@@ -1,0 +1,19 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -298,6 +298,16 @@
+       return false;
+    }
+ 
++   /* ios-sweet (relish texture over a buffer, is_shared): the layout pads the height to 4 rows for GMEM's 16x4 stores,
++    * and an IOSurface holds only its own rows (Minecraft's 2436x1125 drawables: 1128 rows asked, 11045376 > 11026432).
++    * Taken when the real rows fit and the padding is at most 3 rows; such processes render in sysmem (FD_MESA_DEBUG=sysmem,
++    * set by SweetMetal2's dispatch), where nothing is written past the rows. */
++   const uint64_t need = handle->offset + (uint64_t)rsc->layout.pitch0 * (prsc->height0 - 1) +
++                         (uint64_t)util_format_get_blocksize(prsc->format) * prsc->width0;
++   if (rsc->layout.size > fd_bo_size(rsc->bo) && rsc->b.is_shared && !ubwc && tile_mode == TILE6_LINEAR &&
++       need <= fd_bo_size(rsc->bo) && rsc->layout.size - fd_bo_size(rsc->bo) <= 3ull * rsc->layout.pitch0) {
++      rsc->layout.size = fd_bo_size(rsc->bo);
++   }
+    if (rsc->layout.size > fd_bo_size(rsc->bo)) {
+       if (FD_DBG(LAYOUT))
+          mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT, rsc->layout.size,
