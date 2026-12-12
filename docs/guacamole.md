@@ -655,6 +655,17 @@ has no cycle command); percentage still the FG's. ioreg shows them; `sysctl kern
   stage, ~3 MB, and the gauge added ~0.8 MB). 0180: sweet_gpu.c caches its mappings (gpu_io_map), the gauge
   maps from kernel_map (ml_io_map_unmappable, as /dev/pmem). New drivers: map once, or use kernel_map.
 
+- Battery Health in Settings stayed empty: powerd (oslog) "Invalid battery serial number((null))" ->
+  State -1, and "Failed to read battery weightedRa" (Apple's PowerManagement BatteryTimeRemaining.m). 0181:
+  "Serial" = GUACAMOLE-BQ27411 (our label; powerd only uses it to notice a swap) and BatteryData WeightedRa +
+  Ra00-Ra14 from the BQ27411's R_a table (read once at setup: unseal 0x8000 x2, data class 89 block 0, seal
+  0x0020; sweetgaugera=0 skips it). Phone (ios-bh1): R_a 76 81 89 92 91 86 97 119 121 134 167 211 224 254 968,
+  WeightedRa 122, powerd "State:0 MaxCapacity:104".
+- 104, not 68: with CycleCount <= 20 and no stored value powerd takes a new battery (kInitialNominalCapacity-
+  Percentage 104), stores it in /var/MobileSoftwareUpdate/Hardware/Battery/Library/Preferences/
+  com.apple.batteryhealthdata.plist and only lowers it 1% per 5 cycles. The BQ27411 has no cycle counter,
+  so it stays 104 until we have a real cycle count.
+
 Still to take from there: charger seen within 1 s, /dev/pmem direct mapping for wland/adspd/btd, QoS placement + Low Power Mode,
 their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 

@@ -1,0 +1,269 @@
+diff --git a/bsd/dev/sweet_gauge.c b/bsd/dev/sweet_gauge.c
+index 8195019..953704e 100644
+--- a/bsd/dev/sweet_gauge.c
++++ b/bsd/dev/sweet_gauge.c
+@@ -1,9 +1,10 @@
+ /*
+- * GUACAMOLE (OnePlus 7 Pro, SM8150) battery gauge, read only (0180).
++ * GUACAMOLE (OnePlus 7 Pro, SM8150) battery gauge (0180; R_a table 0181).
+  *
+  * Adapted from Project Relish's bsd/dev/sweet_gauge.c (relish-xnu-sm8150, ex coreycusick/ios-guacamole,
+- * 2026-11-26, MIT License, Copyright (c) 2026 Corey Cusick); trimmed for this tree: no R_a table read
+- * (that unseals the chip), no Type-C log. Their notes, kept:
++ * 2026-11-26, MIT License, Copyright (c) 2026 Corey Cusick); trimmed for this tree (no Type-C log).
++ * 0181 adds back their R_a table read (BQ27411 only, once at setup: unseal, read data class 89, seal
++ * again): iOS 16's powerd needs BatteryData WeightedRa for Battery Health. Their notes, kept:
+  *
+  * The TI BQ27541 at I2C 0x55 on QUP wrapper 1 SE0 (DT i2c@a80000, Android i2c-3, qupv3_se8_i2c: SDA/SCL
+  * GPIO88/89 function qup8, 100 kHz), next to the Warp MCU (0x26, not touched). Android's "battery"
+@@ -17,7 +18,8 @@
+  * remaining 0x10, full charge 0x12 (mAh), avg current 0x14 (mA), cycle count 0x2a, SOC 0x2c (%), design
+  * 0x3c (mAh). BQ27411 (bq27421-G1 family, TI SLUUAC5): temp 0x02, volt 0x04, flags 0x06, remaining 0x0c,
+  * full charge 0x0e, avg current 0x10, SOC 0x1c, design 0x3c; no cycle count command (reported as 0).
+- * The DEVICE_TYPE subcommand is the only write; it changes nothing in the chip.
++ * Writes: the DEVICE_TYPE subcommand; on a BQ27411 also ga_read_ra()'s unseal/seal pair and block
++ * selection (no config update mode, nothing written to data memory). sweetgaugera=0 skips that.
+  *
+  * Clocks (Linux gcc-sm8150.c): APCS vote 0x5200c bits 18/19 (wrap1 core 2x / core), 20 (m_ahb), 21
+  * (s_ahb), 22 (wrap1 s0); RCG gcc_qupv3_wrap1_s0_clk_src 0x18148; branches 0x18004 / 0x18008 / 0x18144.
+@@ -45,6 +47,8 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
+ struct sweet_gauge {
+ 	unsigned fcc, design, remaining, cycles, soc, mv, flags;
+ 	int ma, decikelvin;
++	unsigned ra_ok;         /* 0181: 1 when ra[] holds the BQ27411 R_a table (read once at setup) */
++	uint16_t ra[15];
+ };
+ int sweet_gauge_read(struct sweet_gauge *g);
+ 
+@@ -92,6 +96,9 @@ int sweet_gauge_read(struct sweet_gauge *g);
+ static struct {
+ 	vm_offset_t gcc, se, north;
+ 	unsigned clk_sel, sent, got, fails, type;
++	uint16_t ra[15];        /* 0181: BQ27411 R_a table (data class 89), read once; ra_ok when read */
++	bool ra_ok;
++	int ra_err;
+ 	bool tried, ready, dead, off;
+ 	uint32_t irq_last;
+ 	int err_last;
+@@ -330,6 +337,90 @@ ga_se_init(void)
+ 	       !(ga_rd(ga.se, SE_TX_COUNT) & 0xfffffffu) && !(ga_rd(ga.se, SE_RX_COUNT) & 0x1ffffffu);
+ }
+ 
++/* Control() subcommand, as OnePlus's bq27541_cntl_cmd: write 0x00 = LSB, MSB */
++static int
++ga_cntl(unsigned sub)
++{
++	const uint8_t tx[3] = {0x00, (uint8_t)sub, (uint8_t)(sub >> 8)};
++	return ga_msg(tx, 3, NULL, 0, false);
++}
++
++/* CONTROL_STATUS bit 13 (SS): sealed (BQ27411; OnePlus's sealed()) */
++static int
++ga_sealed(bool *sealed)
++{
++	unsigned st = 0;
++	int err = ga_cntl(0x0000);
++	delay(10000);
++	err = err ? err : ga_word(0x00, &st);
++	if (!err) {
++		*sealed = (st & (1u << 13)) != 0;
++	}
++	return err;
++}
++
++/*
++ * 2026-11-27: the BQ27411's R_a table (TI bq27421-G1 TRM: data class 89 "R_a RAM", block 0, 15 big-endian 16-bit
++ * values, the cell's resistance per depth of discharge), which powerd's battery health wants as Ra00-Ra14 and
++ * WeightedRa. Read only: unseal as OnePlus does (Control 0x8000 twice), BlockDataControl (0x61) = 0, DataClass
++ * (0x3e) = 89, DataBlock (0x3f) = 0, read 0x40-0x5f, then seal again (Control 0x0020) if it was sealed. No config
++ * mode, no write to data memory. Called once from ga_setup with ga_lock held. Handed to SweetBattery
++ * (sweet_gauge_read ra[]), which publishes it for powerd as Ra00-Ra14 and WeightedRa.
++ */
++static void
++ga_read_ra(void)
++{
++	bool was_sealed = true, sealed = true;
++	int err = ga_sealed(&was_sealed);
++	if (!err && was_sealed) {
++		for (unsigned attempt = 0; attempt < 5 && sealed && !err; ++attempt) {
++			err = ga_cntl(0x8000);
++			delay(10000);
++			err = err ? err : ga_cntl(0x8000);
++			delay(10000);
++			err = err ? err : ga_sealed(&sealed);
++		}
++	} else {
++		sealed = was_sealed;
++	}
++	uint8_t blk[32];
++	memset(blk, 0, sizeof(blk));
++	if (!err && !sealed) {
++		const uint8_t c1[2] = {0x61, 0x00}, c2[2] = {0x3e, 89}, c3[2] = {0x3f, 0x00}, r0 = 0x40;
++		err = ga_msg(c1, 2, NULL, 0, false);
++		delay(5000);
++		err = err ? err : ga_msg(c2, 2, NULL, 0, false);
++		delay(1000);
++		err = err ? err : ga_msg(c3, 2, NULL, 0, false);
++		delay(10000);
++		err = err ? err : ga_msg(&r0, 1, NULL, 0, true);
++		err = err ? err : ga_msg(NULL, 0, blk, 32, false);
++	} else if (!err) {
++		err = EPERM;                            /* still sealed */
++	}
++	if (was_sealed) {
++		(void)ga_cntl(0x0020);                  /* SEALED again */
++		delay(10000);
++		bool now = false;
++		(void)ga_sealed(&now);
++		if (!now) {
++			GA_LOG("SWEET GAUGE: WARNING: gauge left unsealed\n");
++		}
++	}
++	ga.ra_err = err;
++	if (err) {
++		GA_LOG("SWEET GAUGE: R_a table not read: err %d (was sealed %d, sealed %d)\n", err, was_sealed, sealed);
++		return;
++	}
++	for (unsigned i = 0; i < 15; ++i) {
++		ga.ra[i] = (uint16_t)(((unsigned)blk[2 * i] << 8) | blk[2 * i + 1]);
++	}
++	ga.ra_ok = true;
++	GA_LOG("SWEET GAUGE: R_a: %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u (bytes 30-31 %02x %02x)\n",
++	    ga.ra[0], ga.ra[1], ga.ra[2], ga.ra[3], ga.ra[4], ga.ra[5], ga.ra[6], ga.ra[7], ga.ra[8], ga.ra[9],
++	    ga.ra[10], ga.ra[11], ga.ra[12], ga.ra[13], ga.ra[14], blk[30], blk[31]);
++}
++
+ /* first use: map, clocks, SE; once (a failure is final until reboot). Called with ga_lock held. */
+ static void
+ ga_setup(void)
+@@ -383,6 +474,11 @@ ga_setup(void)
+ 	}
+ 	ga.type = type;
+ 	ga.ready = true;
++	int ra = 1;
++	(void)PE_parse_boot_argn("sweetgaugera", &ra, sizeof(ra));   /* 0181: sweetgaugera=0, no unseal */
++	if (type == 0x0421u && ra) {
++		ga_read_ra();
++	}
+ }
+ 
+ int
+@@ -425,6 +521,8 @@ sweet_gauge_read(struct sweet_gauge *g)
+ 		g->ma = (int)(int16_t)ai;
+ 		g->decikelvin = (int)t;
+ 		g->flags = f;
++		g->ra_ok = ga.ra_ok ? 1u : 0u;
++		memcpy(g->ra, ga.ra, sizeof(g->ra));
+ 	}
+ 	lck_mtx_unlock(&ga_lock);
+ 	return err;
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index c380ddf..36c245c 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -30,6 +30,14 @@
+  * 00 00 on this phone), its learned full charge capacity becomes MaxCapacity / AppleRawMaxCapacity /
+  * NominalChargeCapacity, its design capacity DesignCapacity and its cycle count CycleCount. Only values
+  * that look plausible are used; a failed read keeps the last good ones. The percentage stays the FG's.
++ *
++ * 0181, Battery Health in Settings: iOS 16's powerd left it "unknown" (State -1): "Invalid battery serial
++ * number((null))" and "Failed to read battery weightedRa" (PowerManagement BatteryTimeRemaining.m: no Serial
++ * -> kBHSvcFlagNoSerial -> unknown; no BatteryData WeightedRa -> not determinable). Now "Serial" is a fixed
++ * label of ours for this phone's gauge (it only tells powerd whether the battery was swapped; nothing claims
++ * an Apple battery), and BatteryData holds WeightedRa and Ra00-Ra14 from the BQ27411's own R_a table
++ * (sweet_gauge.c ga_read_ra). WeightedRa is the mean of Ra0-Ra12 (Project Relish's approximation; Apple's
++ * weighting is not public).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -47,6 +55,8 @@ extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
+ struct sweet_gauge {
+ 	unsigned fcc, design, remaining, cycles, soc, mv, flags;
+ 	int ma, decikelvin;
++	unsigned ra_ok;         /* 0181 */
++	uint16_t ra[15];
+ };
+ extern "C" int sweet_gauge_read(struct sweet_gauge *g);
+ 
+@@ -68,6 +78,9 @@ private:
+ 	bool fGaugeOK, fGaugeTempOK;    /* 0180: BQ27541 capacities / temperature usable */
+ 	unsigned fGaugeFcc, fGaugeDesign, fCycles, fGaugeTemp, fGaugeSoc;
+ 	int fGaugeErr;
++	bool fRaOK;                     /* 0181: R_a table read, fWeightedRa valid */
++	unsigned fWeightedRa;
++	uint16_t fRa[15];
+ 	void pollGauge(void);
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -126,6 +139,8 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fGaugeFcc = fGaugeDesign = fCycles = fGaugeTemp = 0;
+ 	fGaugeSoc = 1000;
+ 	fGaugeErr = -1;
++	fRaOK = false;
++	fWeightedRa = 0;
+ 	return true;
+ }
+ 
+@@ -186,6 +201,39 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("SweetBatterySOCEstimated", measured);
+ 	putBool("SweetBatteryTemperatureEstimated", fTemperature == 2500 && !fGaugeTempOK);
+ 	putBool("SweetBatteryGauge", fGaugeOK);
++	if (fGaugeOK) {
++		/* 0181: powerd's battery identity (see the header); our label, not an Apple serial */
++		const OSSymbol *key = OSSymbol::withCString("Serial");
++		OSString *serial = OSString::withCString("GUACAMOLE-BQ27411");
++		if (key && serial) {
++			setPSProperty(key, serial);
++		}
++		OSSafeReleaseNULL(serial);
++		OSSafeReleaseNULL(key);
++	}
++	if (fRaOK) {
++		OSDictionary *data = OSDictionary::withCapacity(17);
++		const OSSymbol *key = OSSymbol::withCString("BatteryData");
++		if (data && key) {
++			OSNumber *n = OSNumber::withNumber(fWeightedRa, 32);
++			if (n) {
++				data->setObject("WeightedRa", n);
++				n->release();
++			}
++			for (unsigned i = 0; i < 15; ++i) {
++				char name[8];
++				snprintf(name, sizeof(name), "Ra%02u", i);
++				n = OSNumber::withNumber(fRa[i], 32);
++				if (n) {
++					data->setObject(name, n);
++					n->release();
++				}
++			}
++			setPSProperty(key, data);
++		}
++		OSSafeReleaseNULL(data);
++		OSSafeReleaseNULL(key);
++	}
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -369,6 +417,22 @@ SweetBattery::pollGauge(void)
+ 		IOLog("SWEET BATTERY: gauge values not plausible: fcc %u design %u cycles %u; not used\n",
+ 		    g.fcc, g.design, g.cycles);
+ 	}
++	if (g.ra_ok && !fRaOK) {
++		unsigned sum = 0;
++		bool sane = true;
++		for (unsigned i = 0; i < 15; ++i) {
++			fRa[i] = g.ra[i];
++			sane = sane && g.ra[i] > 0 && g.ra[i] < 5000;
++			if (i < 13) {
++				sum += g.ra[i];
++			}
++		}
++		if (sane) {
++			fWeightedRa = (sum + 6u) / 13u;
++			fRaOK = true;
++		}
++		IOLog("SWEET BATTERY: gauge R_a table %s, WeightedRa %u\n", sane ? "read" : "not plausible", fWeightedRa);
++	}
+ 	if (ok) {
+ 		fGaugeFcc = g.fcc;
+ 		fGaugeDesign = g.design;
