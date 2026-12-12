@@ -63,6 +63,14 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   RELISH_METAL=0 (bridge) and =1 (relish-metal, "device FD640") both PASS draw/blit/completed/surface; 200 command
   buffers of one draw: 357 us each on the bridge, 131 us on relish-metal.
 
+- Step 5 (Minecraft on relish-metal, /var/local/relish-metal-clients = minecraftpe): first a crash in Apple's
+  -[_MTLDevice supportsFamily:] (relish-metal answers no device queries). The dispatch now opens a bridge device beside
+  relish-metal's and takes every device fact (nmb_device_answer_selector/_answer/_family_waivers) from it. Then
+  Minecraft runs, and relish-metal says what it lacks (mtl2.log, one minute): 3320 command buffers refused
+  "renderCommandEncoder: visibility result buffers are not supported yet" (occlusion queries, every frame); 140
+  "no linear 2436x1125 texture of format 80 at 0, rows 9984 bytes apart" (its CAMetalLayer drawables' IOSurfaces);
+  5 "texture type 5 is not supported yet" (cube); 3 "missing or foreign blit texture". These are the work list.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
