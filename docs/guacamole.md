@@ -677,7 +677,17 @@ PMEM_DIRECT=1); only wland calls pm_direct_on (after WLFW + radio). Phone (ios-p
 (30 s, SSH on), 20 MB over SSH in 12.9 s (~1.55 MB/s; no earlier figure to compare). Old binary:
 /var/local/bin/wland.pre0182. adspd and btd (each ~1.4-4%) not switched yet.
 
-Still to take from there: charger seen within 1 s, direct pmem for adspd/btd, QoS placement + Low Power Mode,
+0183, Low Power Mode (after Relish's xnu12377-lowpower.diff, MIT): sysctl kern.sweet_lowpower; while on the CPU
+governor (0171) takes no touch boost (CPU nor GPU) and aims at ~90 % busy (x1.11 instead of x1.25), and
+SweetFramebuffer's SwapBegin lets a frame begin at most every 33.3 ms. userland/jb/sweet-lpm (job com.sweet.lpm,
+KeepAlive, /var/local/lpm.out; added to the phone's launchd.plist with sweet-root-tweaks.py, old one
+launchd.plist.pre-lpm) follows notify com.apple.system.lowpowermode (powerd's state) into the sysctl;
+`sweet-lpm -q` prints both. Phone (ios-lpm1): Settings' switch reached the kernel; swaps 35/s with 72-82 gaps
+under 17 ms per 5 s before, 20-25/s with 1-2 after; A76 averages while scrolling 1906/1749 -> 1672/1110 MHz
+(one sample each, scrolling not controlled). Relish's QoS placement not taken: 0156 already puts every non-perf
+thread (below user-initiated) on an idle A55 first.
+
+Still to take from there: charger seen within 1 s, direct pmem for adspd/btd,
 their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 
 ## Files app

@@ -1,0 +1,86 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 070c09a..61abd12 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -138,6 +138,15 @@ fg_read16(unsigned address, unsigned copy, uint16_t *value)
+  * 148 % CPU spread over all eight cores, none near 90 %, the A76s averaged 1607 and 1053 MHz.
+  */
+ static uint32_t gov_ms = 20, gov_up = 90, gov_down = 3, gov_boost_ms = 200;
++/*
++ * 0183, Low Power Mode (after Project Relish's xnu12377-lowpower.diff, MIT): sysctl kern.sweet_lowpower, written by
++ * userland/jb/sweet-lpm from iOS's own setting (notify com.apple.system.lowpowermode). While on: no touch boost (CPU
++ * nor GPU), the next clock for ~90 % busy instead of ~80 % (x1.11 instead of x1.25), and SweetFramebuffer lets a
++ * frame begin at most every 33.3 ms (the UI at ~30 fps), so there is less to do and the rows fall by themselves.
++ */
++int sweet_lowpower;
++SYSCTL_INT(_kern, OID_AUTO, sweet_lowpower, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_lowpower, 0,
++    "Low Power Mode (sweet-lpm mirrors iOS's): UI at ~30 fps, no touch boost, ~90 % busy target");
+ static uint64_t gov_boost_until;                /* mach time */
+ static int gov_chan;
+ static bool gov_running;
+@@ -146,8 +155,8 @@ void sweet_cpufreq_boost(void);
+ void
+ sweet_cpufreq_boost(void)
+ {
+-	if (!gov_running || gov_boost_ms == 0) {
+-		return;
++	if (!gov_running || gov_boost_ms == 0 || sweet_lowpower) {
++		return;                         /* 0183: no boost in Low Power Mode */
+ 	}
+ 	uint64_t now = mach_absolute_time(), add;
+ 	nanoseconds_to_absolutetime((uint64_t)gov_boost_ms * NSEC_PER_MSEC, &add);
+@@ -180,7 +189,8 @@ sweet_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (;;) {
+ 		(void)tsleep(&gov_chan, PZERO, "sweetgov", ticks > 0 ? ticks : 1);
+ 		uint64_t now = mach_absolute_time(), span = now - last_at;
+-		bool boost = now < gov_boost_until;
++		bool lp = sweet_lowpower != 0;
++		bool boost = !lp && now < gov_boost_until;
+ 		uint32_t busy[SWEET_CPUS];
+ 		for (int c = 0; c < SWEET_CPUS; c++) {
+ 			uint64_t idle = sweet_cpu_idle_mach(c), di = idle > last_idle[c] ? idle - last_idle[c] : 0;
+@@ -198,7 +208,7 @@ sweet_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 			uint32_t want = rows - 1;
+ 			if (!boost && load < gov_up) {
+-				uint64_t target = ((uint64_t)osm_khz[d][cur] * load * 125) / 10000;
++				uint64_t target = ((uint64_t)osm_khz[d][cur] * load * (lp ? 111u : 125u)) / 10000;
+ 				for (want = 0; want < rows - 1 && osm_khz[d][want] < target; want++) {
+ 				}
+ 			}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 27b678c..bbc1cc1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -69,6 +69,7 @@ static struct {
+ #include <kern/clock.h>
+ #include <kern/thread_call.h>
+ #include <sys/proc.h>
++extern "C" int sweet_lowpower;          /* bsd/dev/sweet_cpufreq.c, 0183 */
+ 
+ /*
+  * 0174: display off/on (RequestPowerChange, 0079) also puts the panel to sleep and wakes it, through 0173's DCS
+@@ -1283,6 +1284,23 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBSwapBegin:
++		/*
++		 * 0183 Low Power Mode (kern.sweet_lowpower, bsd/dev/sweet_cpufreq.c): a frame begins at most every 33.3 ms,
++		 * so the UI draws ~30 frames a second. CoreAnimation is paced by its swaps here (0154: it never registers
++		 * for vsync notifications). After Project Relish (MIT).
++		 */
++		if (sweet_lowpower) {
++			static uint64_t lp_next;
++			uint64_t period, now = mach_absolute_time();
++			nanoseconds_to_absolutetime(33333333ull, &period);
++			if (lp_next > now) {
++				uint64_t ns;
++				absolutetime_to_nanoseconds(lp_next - now, &ns);
++				IOSleep((unsigned)((ns + 999999ull) / 1000000ull));
++				now = mach_absolute_time();
++			}
++			lp_next = lp_next + period > now ? lp_next + period : now + period;
++		}
+ 		IOLockLock(fFB->fLock);
+ 		out[0] = ++fFB->fSwapID;
+ 		IOLockUnlock(fFB->fLock);

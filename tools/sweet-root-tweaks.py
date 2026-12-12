@@ -32,6 +32,7 @@ screen (image versions v8-v14 in NOTES.md):
                   runs /var/local/bin/bluetoold), com.sweet.adspd (speaker audio:
                   /var/local/bin/adspd serve with ADSPD_BOOT and /var/local/adspd.boot)
                   com.sweet.gnssfeed (GPS: the modem's fixes from wland into locationd)
+                  com.sweet.lpm (Low Power Mode into kern.sweet_lowpower, xnu 0183)
                   com.sweet.sshd (the rootless Procursus bootstrap's sshd in
                   /var/jb) and com.sweet.jbinit (/var/jb/etc/rc.d: ElleKit's
                   loader, tweaks; boot-arg sweetnojb=1 skips it), all RunAtLoad,
@@ -136,6 +137,17 @@ NET_JOBS = {
         'POSIXSpawnType': 'Interactive',
         'StandardOutPath': '/var/local/gnssfeed.out',
         'StandardErrorPath': '/var/local/gnssfeed.out',
+    },
+    # Low Power Mode (2026-12-12, xnu 0183): sweet-lpm (userland/jb) mirrors iOS's setting into
+    # kern.sweet_lowpower (no touch boost, ~90 % busy target, UI paced to ~30 fps). KeepAlive.
+    '/System/Library/LaunchDaemons/com.sweet.lpm.plist': {
+        'Label': 'com.sweet.lpm',
+        'ProgramArguments': ['/var/local/bin/sweet-lpm'],
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'POSIXSpawnType': 'Interactive',
+        'StandardOutPath': '/var/local/lpm.out',
+        'StandardErrorPath': '/var/local/lpm.out',
     },
     '/System/Library/LaunchDaemons/com.sweet.sshd.plist': {
         'Label': 'com.sweet.sshd',

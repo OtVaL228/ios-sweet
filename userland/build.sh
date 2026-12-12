@@ -26,6 +26,7 @@ build sweet-sysapps sysapps/sweet-sysapps.m -fobjc-arc -framework Foundation
 codesign -f -s - --entitlements sysapps/entitlements.plist out/sweet-sysapps
 build sweet-fs fsutil/sweet-fs.c -framework CoreFoundation
 build hfsgrow fsutil/hfsgrow.c
+build sweet-lpm jb/sweet-lpm.c  # Low Power Mode -> kern.sweet_lowpower (job com.sweet.lpm, xnu 0183)
 build kmsg jb/kmsg.c        # kernel message buffer over SSH (/var/local/kmsg [PATTERN])
 # Wi-Fi: ios-flame's wland (userland/wland/README.md): modem + WLFW + WCN3990 radio from userland over /dev/pmem
 (cd wland && $CC -Wno-unused-parameter -o ../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
