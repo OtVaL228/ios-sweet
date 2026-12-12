@@ -719,6 +719,19 @@ userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /u
 - Relish's notes: a process with a Metal device cannot also open ANGLE's Vulkan device (GL games do not open Metal);
   frames are read back into the layer's IOSurface at each present (glReadPixels): correct, not zero-copy.
 
+### Metal games (2026-12-12)
+
+- An app gets a Metal device only when listed in /var/local/mtl2-clients ("MTL2[pid name]: not listed ... no Metal
+  device" in /var/local/mtl2.log); without one Minecraft 1.26.52 threw and aborted at start. minecraftpe added
+  (old list mtl2-clients.pre-mc).
+- Then "MISSING NBCommandBuffer -blitCommandEncoderWithDescriptor:" (abort) and "-presentDrawable:" (CAMetalLayer
+  apps). userland/metal2/NativeBridgeMetalFrontend.mm now has the descriptor forms of the blit and compute encoders
+  (Relish's adrenometal-blitdesc, MIT) and presentDrawable: / atTime: / afterMinimumDuration:, presented from the
+  completed handlers (after the GPU finished and the surfaces were flushed). Phone: Minecraft runs (185 % CPU).
+  Bundle backup: /System/Library/Extensions/SweetMetal2.bundle.pre-blitdesc. Relish's iOS 16 frontend
+  (relish-userland/ios/metal2) is ~1000 lines ahead of ours but needs three bridge functions ours lacks
+  (nmb_render_set_{color,depth,stencil}_store_action).
+
 ## Files app
 
 On My iPhone is FileProvider's LocalStorage domain on FPFS, which iOS 16

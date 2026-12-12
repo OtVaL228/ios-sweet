@@ -874,6 +874,15 @@ static void scheduled(void *context);
  gBlits++;encodedWork.blits++;
  return [self encoder:[NBBlitEncoder new] handle:self.committed?nullptr:nmb_blit_encoder_new(_handle) what:@"blitCommandEncoder"];
 }
+// 2026-12-12 (Minecraft 1.26.52 aborted at start: "MISSING NBCommandBuffer -blitCommandEncoderWithDescriptor:"): the
+// descriptor forms of the blit and compute encoders (Metal 3 / iOS 15+), as Project Relish's adrenometal-blitdesc.diff
+// (MIT). The descriptors' sample buffer attachments (GPU counters) are not kept.
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+ (void)d;return [self blitCommandEncoder];
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
+ return [self computeCommandEncoderWithDispatchType:d?d.dispatchType:MTLDispatchTypeSerial];
+}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  NmbRenderPassDescriptor pass={};
  {
@@ -927,6 +936,23 @@ static void scheduled(void *context);
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+// 2026-12-12 (Minecraft: "MISSING NBCommandBuffer -presentDrawable:"; apps drawing into a CAMetalLayer): the drawable is
+// presented from the completed handlers, which run after the GPU finished and the imported surfaces were flushed (finish),
+// so CoreAnimation never shows a half-written IOSurface (Project Relish's rule, MIT). Not after a refusal (status Error).
+- (void)present:(id<MTLDrawable>)drawable how:(void (^)(id<MTLDrawable>))how {
+ if(!drawable || ![drawable respondsToSelector:@selector(present)]){[self refuse:@"presentDrawable: invalid drawable"];return;}
+ if(self.committed){[self refuse:@"presentDrawable: after commit"];return;}
+ [self addCompletedHandler:^(id<MTLCommandBuffer> cb){
+  if(cb.status==MTLCommandBufferStatusCompleted){@try{how(drawable);}@catch(NSException *e){NBLOG(@"native-metal: present: %@",e);}}
+ }];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable {[self present:drawable how:^(id<MTLDrawable> d){[d present];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {[self present:drawable how:^(id<MTLDrawable> d){[d presentAtTime:t];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+ [self present:drawable how:^(id<MTLDrawable> d){
+  if([(id)d respondsToSelector:@selector(presentAfterMinimumDuration:)])[d presentAfterMinimumDuration:duration];else [d present];
+ }];
+}
 - (void)enqueue {}
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
