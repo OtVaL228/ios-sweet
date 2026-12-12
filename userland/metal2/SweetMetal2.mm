@@ -245,12 +245,25 @@ static bool listed(void)
 		if (vk)
 			dladdr(vk, &tu);
 		sm2_log("images: SweetMetal2 %p, libvulkan_freedreno %p", self.dli_fbase, tu.dli_fbase);
-		/* backboardd: the frontend's counters every 10 s, into /var/local/mtl2.log only (with /var/local/mtl2-telemetry) */
-		if (device && !strcmp(getprogname(), "backboardd"))
+		/*
+		 * The frontend's counters every 10 s, into /var/local/mtl2.log (with /var/local/mtl2-telemetry): backboardd, and
+		 * 2026-12-12 any process whose name is a word of that file (Minecraft's black screen).
+		 */
+		if (device)
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 				for (;;) {
 					sleep(10);
-					if (access("/var/local/mtl2-telemetry", F_OK) != 0)
+					FILE *tf = fopen("/var/local/mtl2-telemetry", "r");
+					if (!tf)
+						continue;
+					char want[512] = "";
+					size_t got = fread(want, 1, sizeof(want) - 1, tf);
+					fclose(tf);
+					want[got] = 0;
+					bool listed = !strcmp(getprogname(), "backboardd");
+					for (char *w = strtok(want, " \t\n"); w && !listed; w = strtok(NULL, " \t\n"))
+						listed = !strcmp(w, getprogname());
+					if (!listed)
 						continue;
 					static char text[8192];
 					native_bridge_metal_telemetry(text, sizeof(text));

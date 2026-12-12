@@ -1048,11 +1048,20 @@ static void scheduled(void *context);
 // 2026-12-12 (Minecraft: "MISSING NBCommandBuffer -presentDrawable:"; apps drawing into a CAMetalLayer): the drawable is
 // presented from the completed handlers, which run after the GPU finished and the imported surfaces were flushed (finish),
 // so CoreAnimation never shows a half-written IOSurface (Project Relish's rule, MIT). Not after a refusal (status Error).
+static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{0};
 - (void)present:(id<MTLDrawable>)drawable how:(void (^)(id<MTLDrawable>))how {
  if(!drawable || ![drawable respondsToSelector:@selector(present)]){[self refuse:@"presentDrawable: invalid drawable"];return;}
  if(self.committed){[self refuse:@"presentDrawable: after commit"];return;}
+ const uint64_t q=++gPresentQueued;
+ if(q<=3 || q%600==0){
+  id<MTLTexture> t=[(id)drawable respondsToSelector:@selector(texture)]?[(id)drawable texture]:nil;
+  NBLOG(@"native-metal: drawable #%llu %@ texture %@ %lux%lu fmt %lu (shown %llu, dropped %llu)",(unsigned long long)q,
+   NSStringFromClass([(id)drawable class]),NSStringFromClass([(id)t class]),(unsigned long)t.width,(unsigned long)t.height,
+   (unsigned long)t.pixelFormat,(unsigned long long)gPresentShown.load(),(unsigned long long)gPresentDropped.load());
+ }
  [self addCompletedHandler:^(id<MTLCommandBuffer> cb){
-  if(cb.status==MTLCommandBufferStatusCompleted){@try{how(drawable);}@catch(NSException *e){NBLOG(@"native-metal: present: %@",e);}}
+  if(cb.status==MTLCommandBufferStatusCompleted){gPresentShown++;@try{how(drawable);}@catch(NSException *e){NBLOG(@"native-metal: present: %@",e);}}
+  else {const uint64_t d=++gPresentDropped;if(d<=3 || d%600==0)NBLOG(@"native-metal: drawable dropped: command buffer status %ld error %@",(long)cb.status,cb.error);}
  }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {[self present:drawable how:^(id<MTLDrawable> d){[d present];}];}
@@ -1208,6 +1217,9 @@ static void completed(void *context) {
 // ---- the device ----
 template <typename T> static T failWith(NSError **error,NSString *what,T value) {
  noteProblem([NSString stringWithFormat:@"%@: %@",what,lastError()]);
+ // 2026-12-12: the first refusals of each process also to the log (they reached only the app: Minecraft drew 0 a frame)
+ {static std::atomic<uint32_t> said{0};const uint32_t k=said++;
+  if(k<40 || k%500==0)NBLOG(@"native-metal: refused #%u %@: %@",k+1,what,lastError());}
  if(error)*error=nbError([NSString stringWithFormat:@"%@: %@",what,lastError()]);
  return value;
 }

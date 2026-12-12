@@ -750,6 +750,13 @@ userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /u
   string's neighbours): -[MTLRenderPassDescriptorInternal setVisibilityResultBuffer:] rejects our NBBuffer (no
   MTLBuffer conformance) and drops it, so occlusion-query passes had no buffer. The frontend now declares NBBuffer
   MTLBuffer (+ MTLBufferSPI) and NBTexture MTLTexture (class_addProtocol, as the device): 0 such lines after.
+- Still black. Diagnostics: /var/local/mtl2-telemetry may now list process names (telemetry every 10 s for them too,
+  backboardd always); the frontend logs drawable counts ("drawable #N ... shown/dropped") and the first 40 refusals of
+  each process ("refused #N what: error"). Minecraft (2026-12-12 20:10): ~230 command buffers/s, each "rp5 dr0 bl1"
+  (5 passes, 0 draws, 1 blit), every drawable shown (2436x1125 BGRA), no refusal at all, and with its shader cache
+  removed still "T library n=0, pipeline n=0": it never makes a library or pipeline through us. So it is waiting before
+  drawing (the Mojang splash was its blit). Open: which device call it makes instead (methods we do not override go to
+  Apple's _MTLDevice and may return nil quietly).
 
 ## Files app
 
