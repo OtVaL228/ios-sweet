@@ -38,6 +38,16 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   Phone: `relish-m2test`: "screen FD640 / freedreno", NIR compute 4096/4096 in 10.4 ms, PASS. So gallium freedreno and
   the darwin backend work on iOS 16 with our kernel's NativeAdreno ABI 1, beside the running Turnip stack.
 
+- M3 (same day): build-m3.sh with the same variables; its m3prep needs `cargo build --release` once without
+  --offline (a crate missing from the cache). Phone: `relish-m3run /var/local/m3 fill|saxpy|reverse64`: all PASS
+  (Metal kernels through our metal2vulkan -> SPIR-V -> NIR -> ir3 -> gallium).
+- M4/M5 for iOS arm64: userland/metal2/relish-build-ios-m4.sh (copy it into relish-gpu as build-ios-m4.sh): Rust's
+  prebuilt aarch64-apple-ios std instead of arm64e -Z build-std, no pac-rewrite; relish_pac.c's trampolines need
+  userland/metal2/relish-pac-arm64.patch (xpaci only on arm64e). librelish_nmb.dylib exports 234 nmb_* (111 real).
+  Phone: `relish-metalbench /var/local/m3/kernels.air`: 30/30 self-tests PASS (compute, blits, textures, render
+  passes incl. blending/depth/MRT/indirect/4x MSAA, IOSurface read/draw/blit, the nmb_* draw/blit/completion); 2000
+  dispatches in 20 command buffers: 1.36 us CPU per dispatch encode, 7.3 us per commit, 101k dispatches/s.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

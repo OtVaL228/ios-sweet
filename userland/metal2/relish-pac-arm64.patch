@@ -1,0 +1,24 @@
+diff --git a/tools/m5/relish_pac.c b/tools/m5/relish_pac.c
+index 26441cb..1314cf9 100644
+--- a/tools/m5/relish_pac.c
++++ b/tools/m5/relish_pac.c
+@@ -23,12 +23,18 @@
+ #define RL_STRIP(f) ptrauth_strip((void *)(f), ptrauth_key_function_pointer)
+ #define RL_SIGN(f) ptrauth_sign_unauthenticated(RL_STRIP(f), ptrauth_key_function_pointer, 0)
+ 
++/* ios-sweet: on arm64 (iOS 16 apps, no PAC) the trampolines only branch */
++#if defined(__arm64e__)
++#define RL_XPACI(r) "xpaci " r "\n\t"
++#else
++#define RL_XPACI(r) ""
++#endif
+ /* Rust -> C: one trampoline a register (x30 is the link register, never a target) */
+ #define RL_CALL(n)                                                                                                     \
+    __attribute__((naked, used, visibility("hidden"))) void rl_pac_call_x##n(void);                                     \
+    __attribute__((naked, used, visibility("hidden"))) void rl_pac_call_x##n(void)                                      \
+    {                                                                                                                   \
+-      __asm__ volatile("xpaci x" #n "\n\tbr x" #n);                                                                    \
++      __asm__ volatile(RL_XPACI("x" #n) "br x" #n);                                                                  \
+    }
+ RL_CALL(0) RL_CALL(1) RL_CALL(2) RL_CALL(3) RL_CALL(4) RL_CALL(5) RL_CALL(6) RL_CALL(7) RL_CALL(8) RL_CALL(9)
+ RL_CALL(10) RL_CALL(11) RL_CALL(12) RL_CALL(13) RL_CALL(14) RL_CALL(15) RL_CALL(16) RL_CALL(17) RL_CALL(18) RL_CALL(19)
