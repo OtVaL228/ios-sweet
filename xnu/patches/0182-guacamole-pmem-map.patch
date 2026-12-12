@@ -1,0 +1,147 @@
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index 3c65b35..5a5b891 100644
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -18,6 +18,13 @@
+  *   ioctl PMEM_LIST    allocation table, for tools that lost their state
+  *   ioctl PMEM_RPMH    one RPMh active vote: resource name, 1-4 (offset, value) commands
+  *                      (ARC levels, VRM rails; bsd/dev/sweet_rpmh.c)
++ *   ioctl PMEM_MAP     {pa, size} -> {uaddr} (0182): maps physical memory the kernel does not manage
++ *                      into the caller as device memory, so wland/adspd/btd poll with plain loads
++ *                      and stores instead of one pread/pwrite system call per access. Page aligned,
++ *                      at most 16 MB, not below 1 MB, never managed RAM (EPERM: pm_alloc buffers stay
++ *                      on read/write, which keep them coherent), never the apps SMMU (EPERM: the
++ *                      hypervisor traps and emulates it, and a direct access crash-dumped the SoC in
++ *                      Project Relish). After Relish's xnu12377-pmem-map.diff (MIT, Corey Cusick).
+  *
+  * Userland side: userland/wland/pmem.h (same structs and numbers).
+  *
+@@ -81,6 +88,19 @@ struct pmem_rpmh {
+ 	uint32_t value[4];
+ };
+ #define PMEM_RPMH       _IOW('P', 5, struct pmem_rpmh)
++/* 0182 */
++struct pmem_map {
++	uint64_t pa;            /* in */
++	uint64_t size;          /* in */
++	uint64_t uaddr;         /* out */
++};
++#define PMEM_MAP        _IOWR('P', 6, struct pmem_map)
++#define PMEM_MAP_MAX    (16ull << 20)
++#define PMEM_MAP_LOW    0x100000ull     /* nothing below this is mapped into a process (Relish: physical 0 hung) */
++#define PMEM_SMMU_PA    0x15000000ull   /* apps SMMU (DT apps-smmu@15000000), trapped by the hypervisor */
++#define PMEM_SMMU_END   0x15200000ull
++extern int sweet_pmem_map_user(uint64_t pa, uint64_t size, uint64_t *uaddr);   /* SweetPlatformExpert.cpp */
++static uint64_t pm_st_umaps;
+ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+ 
+ #define PMEM_MAPS       16              /* 2 MB device windows, round robin */
+@@ -344,6 +364,31 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
+ 		printf("SWEET PMEM: rpmh %s %u cmds (%#x=%u ...) -> %d\n", r->res, r->n, r->offset[0], r->value[0], err);
+ 		return err;
+ 	}
++	case PMEM_MAP: {
++		struct pmem_map *m = (struct pmem_map *)data;
++		lck_mtx_unlock(&sweet_pmem_lock);       /* mapping into the caller's map: not under our lock */
++		if (m->size == 0 || m->size > PMEM_MAP_MAX || ((m->pa | m->size) & PAGE_MASK) || m->pa + m->size < m->pa) {
++			return EINVAL;
++		}
++		if (m->pa < PMEM_MAP_LOW) {
++			return EINVAL;
++		}
++		if (m->pa < PMEM_SMMU_END && m->pa + m->size > PMEM_SMMU_PA) {
++			return EPERM;
++		}
++		for (uint64_t o = 0; o < m->size; o += PAGE_SIZE) {
++			if (pmap_valid_address(m->pa + o)) {
++				return EPERM;
++			}
++		}
++		err = sweet_pmem_map_user(m->pa, m->size, &m->uaddr);
++		printf("SWEET PMEM: map %#llx +%#llx into pid %d: %d at %#llx\n", m->pa, m->size, proc_selfpid(), err,
++		    err ? 0ull : m->uaddr);
++		if (err == 0) {
++			__atomic_fetch_add(&pm_st_umaps, 1, __ATOMIC_RELAXED);
++		}
++		return err;
++	}
+ 	default:
+ 		err = ENOTTY;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 0631685..335de25 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -79,4 +79,72 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+  * "compatible" string and "model" (D22AP / iPhone10,3 in the ADT), which
+  * is what the iPhone userland (MobileGestalt) expects.
+  */
++
++/*
++ * 0182: /dev/pmem PMEM_MAP (bsd/dev/sweet_pmem.c, which checks the range). Maps physical memory the kernel does
++ * not manage into the calling process as device memory (kIOMapInhibitCache: VM_WIMG_IO, as /dev/pmem's own
++ * windows). The IOMemoryMap is kept here with the pid; maps of processes that are gone are released when a new
++ * map is asked for. From Project Relish's SweetPlatformExpert.cpp (2026-11-26, MIT, Corey Cusick).
++ */
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLocks.h>
++#include <sys/proc.h>
++#include <sys/errno.h>
++
++#define SWEET_UMAPS 256
++static struct {
++	int pid;
++	IOMemoryMap *map;
++} sweet_umaps[SWEET_UMAPS];
++static IOLock *sweet_umap_lock;
++
++extern "C" int sweet_pmem_map_user(uint64_t pa, uint64_t size, uint64_t *uaddr);
++
++extern "C" int
++sweet_pmem_map_user(uint64_t pa, uint64_t size, uint64_t *uaddr)
++{
++	if (sweet_umap_lock == NULL) {
++		IOLock *l = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, l, (void * volatile *)&sweet_umap_lock)) {
++			IOLockFree(l);
++		}
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, size, kIODirectionInOut, TASK_NULL);
++	if (md == NULL) {
++		return ENOMEM;
++	}
++	IOMemoryMap *map = md->createMappingInTask(current_task(), 0, kIOMapAnywhere | kIOMapInhibitCache);
++	md->release();
++	if (map == NULL) {
++		return ENOMEM;
++	}
++	int pid = proc_selfpid(), slot = -1;
++	IOLockLock(sweet_umap_lock);
++	for (int i = 0; i < SWEET_UMAPS; i++) {
++		if (sweet_umaps[i].map != NULL) {
++			proc_t p = proc_find(sweet_umaps[i].pid);
++			if (p == NULL) {
++				sweet_umaps[i].map->release();
++				sweet_umaps[i].map = NULL;
++			} else {
++				proc_rele(p);
++			}
++		}
++		if (sweet_umaps[i].map == NULL && slot < 0) {
++			slot = i;
++		}
++	}
++	if (slot >= 0) {
++		sweet_umaps[slot].pid = pid;
++		sweet_umaps[slot].map = map;
++	}
++	IOLockUnlock(sweet_umap_lock);
++	if (slot < 0) {
++		map->release();
++		return ENOSPC;
++	}
++	*uaddr = map->getAddress();
++	return 0;
++}
++
+ #endif /* SWEET */

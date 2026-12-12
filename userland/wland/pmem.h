@@ -51,5 +51,8 @@ int pm_list(struct pmem_list *l);
 int pm_rpmh(const char *res, unsigned n, const uint32_t *off, const uint32_t *val);	/* errno or 0 */
 void delay_ms(unsigned ms);
 int wait_bit(uint64_t pa, uint32_t mask, int set, unsigned ms);	/* 0 = ok */
+/* xnu 0182: direct mapped access (pmem.c) only after the program says its hardware is up AND PMEM_DIRECT=1 is in
+ * its environment; until then (and for anything the kernel refuses) every access is a pread/pwrite. */
+void pm_direct_on(const char *why);
 
 #endif

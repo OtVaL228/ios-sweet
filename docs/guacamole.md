@@ -666,7 +666,18 @@ has no cycle command); percentage still the FG's. ioreg shows them; `sysctl kern
   com.apple.batteryhealthdata.plist and only lowers it 1% per 5 cycles. The BQ27411 has no cycle counter,
   so it stays 104 until we have a real cycle count.
 
-Still to take from there: charger seen within 1 s, /dev/pmem direct mapping for wland/adspd/btd, QoS placement + Low Power Mode,
+0182, /dev/pmem direct mapping (Relish's PMEM_MAP, MIT): ioctl PMEM_MAP {pa, size} maps unmanaged physical
+memory into the caller as device memory (SweetPlatformExpert.cpp, IOMemoryDescriptor + createMappingInTask,
+kIOMapInhibitCache); refused below 1 MB, for managed RAM and for the apps SMMU 0x15000000-0x151fffff
+(hypervisor-trapped; a direct access crash-dumped Relish's phone). userland/wland/pmem.c (shared by wland,
+adspd, btd): after pm_direct_on(), 2 MB windows mapped once, single base-register ldr/str; bulk >= 64 KB,
+unaligned and refused ranges stay on pread/pwrite. Opt-in per boot: boot-arg sweetpmemdirect=1 (or
+PMEM_DIRECT=1); only wland calls pm_direct_on (after WLFW + radio). Phone (ios-pmd1): wland mapped SMEM
+0x86000000, its pool 0xe0000000, WLAN CE 0x18800000/0x18a00000, IPC 0x17c00000; wland 20% -> 2.9% CPU idle
+(30 s, SSH on), 20 MB over SSH in 12.9 s (~1.55 MB/s; no earlier figure to compare). Old binary:
+/var/local/bin/wland.pre0182. adspd and btd (each ~1.4-4%) not switched yet.
+
+Still to take from there: charger seen within 1 s, direct pmem for adspd/btd, QoS placement + Low Power Mode,
 their USB host notes (femto PHY left in charger detection, PIPE clock from UTMI, SMMU S1 bypass).
 
 ## Files app
