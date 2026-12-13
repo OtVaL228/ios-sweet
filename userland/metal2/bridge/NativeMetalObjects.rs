@@ -993,6 +993,49 @@ pub extern "C" fn nmb_function_release(function: *mut NmbFunction) {
 // 2026-12-12 (guacamole; Project Relish's adrenometal-vattr, MIT): MTLFunction's vertexAttributes / stageInputAttributes.
 // bgfx (Minecraft's Renderdragon) builds each pipeline's vertex descriptor from vertexAttributes; unanswered (nil), every
 // descriptor was empty and nothing drew after the Mojang splash. -1: nil.
+// 2026-12-13 (guacamole): the reflection of library function `name` as text, for the frontend's MTLRenderPipelineReflection
+// (bgfx/Minecraft asks every render pipeline with MTLPipelineOptionBufferTypeInfo and recreated them forever on nil). One
+// tab-separated line per binding, in declaration order:
+//   B name type index used access   then for a buffer: alignment data_size data_type has_struct, for a texture:
+//   texture_type texture_data_type is_depth array_length, for threadgroup memory: alignment data_size
+// and after a buffer binding with a struct, one line per member: M name offset data_type array_length element_type stride
+// (array_length 0: not an array). Returns the length the text needs (0: no reflection, nil); written up to `size`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_reflection_text(library: *const NmbLibrary, name: *const c_char, out: *mut c_char, size: usize) -> usize {
+    guard(0, || {
+        let lib = &get(library)?.0;
+        if name.is_null() {
+            return Err("null name".into());
+        }
+        // SAFETY: the caller's contract.
+        let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("name"))?;
+        let Some(r) = lib.reflection_for_function_with_name(name).map_err(e("reflection"))? else { return Ok(0) };
+        let mut t = String::new();
+        for b in r.bindings() {
+            t += &format!("B\t{}\t{}\t{}\t{}\t{}", b.name(), b.binding_type().as_raw(), b.index(), u8::from(b.is_used()),
+                          b.access().as_raw());
+            if let Some(buf) = b.buffer() {
+                t += &format!("\t{}\t{}\t{}\t{}\n", buf.buffer_alignment(), buf.buffer_data_size(), buf.buffer_data_type().as_raw(),
+                              u8::from(buf.buffer_struct_type().is_some()));
+                if let Some(st) = buf.buffer_struct_type() {
+                    for m in st.members() {
+                        let (len, elem, stride) = m.array_type().map_or((0, 0, 0), |a| (a.array_length(), a.element_type().as_raw(), a.stride()));
+                        t += &format!("M\t{}\t{}\t{}\t{}\t{}\t{}\n", m.name(), m.offset(), m.data_type().as_raw(), len, elem, stride);
+                    }
+                }
+            } else if let Some(tex) = b.texture() {
+                t += &format!("\t{}\t{}\t{}\t{}\n", tex.texture_type().as_raw(), tex.texture_data_type().as_raw(),
+                              u8::from(tex.is_depth_texture()), tex.array_length());
+            } else if let Some(tg) = b.threadgroup() {
+                t += &format!("\t{}\t{}\n", tg.threadgroup_memory_alignment(), tg.threadgroup_memory_data_size());
+            } else {
+                t.push('\n');
+            }
+        }
+        Ok(copy_out(&t, out, size).max(1))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_function_attribute_count(function: *const NmbFunction, stage_input: bool) -> i32 {
     guard(-1, || {

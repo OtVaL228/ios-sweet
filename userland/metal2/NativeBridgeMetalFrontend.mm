@@ -11,6 +11,8 @@
 #import <IOSurface/IOSurfaceRef.h>
 #include <os/lock.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -342,7 +344,109 @@ static NBTexture *surfaceYCbCrTexture(NBBuffer *buffer,MTLTextureDescriptor *d,I
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic) MTLFunctionType functionType;
 @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
+@property(nonatomic,strong) id library;           // 2026-12-13: its NBLibrary, for reflection (nmb_library_reflection_text)
 @end
+// 2026-12-13: pipeline reflection (MTLPipelineOptionBufferTypeInfo / ArgumentInfo). bgfx (Minecraft) asks it for every render
+// pipeline to find its uniforms and recreated the pipelines forever while we answered nil. Built from the bridge's reflection of
+// each function (nmb_library_reflection_text): one object answers MTLArgument's and MTLBinding's properties, structs one level deep.
+@interface NBReflArray : NSObject
+@property(nonatomic) MTLDataType elementType;
+@property(nonatomic) NSUInteger arrayLength,stride,argumentIndexStride;
+@end
+@implementation NBReflArray
+- (MTLStructType *)elementStructType {return nil;}
+- (MTLArrayType *)elementArrayType {return nil;}
+- (MTLTextureReferenceType *)elementTextureReferenceType {return nil;}
+- (MTLPointerType *)elementPointerType {return nil;}
+- (MTLDataType)dataType {return MTLDataTypeArray;}
+@end
+@interface NBReflMember : NSObject
+@property(nonatomic,copy) NSString *name;
+@property(nonatomic) NSUInteger offset,argumentIndex;
+@property(nonatomic) MTLDataType dataType;
+@property(nonatomic,strong) NBReflArray *array;
+@end
+@implementation NBReflMember
+- (MTLStructType *)structType {return nil;}
+- (MTLArrayType *)arrayType {return (MTLArrayType *)_array;}
+- (MTLTextureReferenceType *)textureReferenceType {return nil;}
+- (MTLPointerType *)pointerType {return nil;}
+@end
+@interface NBReflStruct : NSObject
+@property(nonatomic,strong) NSMutableArray *list;
+@end
+@implementation NBReflStruct
+- (NSArray *)members {return _list;}
+- (MTLStructMember *)memberByName:(NSString *)name {
+ for(NBReflMember *m in _list)if([m.name isEqualToString:name])return (MTLStructMember *)m;
+ return nil;
+}
+- (MTLDataType)dataType {return MTLDataTypeStruct;}
+@end
+@interface NBReflArgument : NSObject
+@property(nonatomic,copy) NSString *name;
+@property(nonatomic) NSUInteger type,access,index,bufferAlignment,bufferDataSize,threadgroupMemoryAlignment,threadgroupMemoryDataSize,
+ arrayLength,textureType;
+@property(nonatomic) BOOL active,depthTexture;
+@property(nonatomic) MTLDataType bufferDataType,textureDataType;
+@property(nonatomic,strong) NBReflStruct *structType;
+@end
+@implementation NBReflArgument
+- (BOOL)isActive {return _active;}
+- (BOOL)isUsed {return _active;}
+- (BOOL)used {return _active;}
+- (BOOL)isArgument {return NO;}
+- (BOOL)argument {return NO;}
+- (BOOL)isDepthTexture {return _depthTexture;}
+- (MTLStructType *)bufferStructType {return (MTLStructType *)_structType;}
+- (MTLPointerType *)bufferPointerType {return nil;}
+- (NSString *)description {return [NSString stringWithFormat:@"<NBReflArgument %@ type %lu index %lu%@>",_name,(unsigned long)_type,(unsigned long)_index,_active?@"":@" unused"];}
+@end
+@interface NBReflPipeline : NSObject
+@property(nonatomic,strong) NSArray *vertexArguments,*fragmentArguments;
+@end
+@implementation NBReflPipeline
+- (NSArray *)vertexBindings {return _vertexArguments;}
+- (NSArray *)fragmentBindings {return _fragmentArguments;}
+- (NSArray *)tileArguments {return nil;}
+- (NSArray *)tileBindings {return nil;}
+- (NSArray *)objectBindings {return nil;}
+- (NSArray *)meshBindings {return nil;}
+- (NSArray *)arguments {return _vertexArguments;}
+- (NSArray *)bindings {return _vertexArguments;}
+- (uint64_t)usageFlags {return 0;}
+@end
+static NSArray *reflectionArguments(id function) {
+ if(![function isKindOfClass:[NBFunction class]])return nil;
+ NBFunction *f=(NBFunction *)function;
+ id lib=f.library;if(!lib || !f.name)return nil;
+ NmbLibrary *handle=((NBLibrary *)lib).handle;
+ std::vector<char> text(16384);
+ size_t need=nmb_library_reflection_text(handle,f.name.UTF8String,text.data(),text.size());
+ if(need==0)return nil;
+ if(need>=text.size()){text.resize(need+1);nmb_library_reflection_text(handle,f.name.UTF8String,text.data(),text.size());}
+ NSMutableArray *out=[NSMutableArray array];NBReflArgument *last=nil;
+ for(NSString *line in [@(text.data()) componentsSeparatedByString:@"\n"]){
+  NSArray<NSString *> *c=[line componentsSeparatedByString:@"\t"];
+  if(c.count>=6 && [c[0] isEqualToString:@"B"]){
+   NBReflArgument *a=[NBReflArgument new];a.name=c[1];a.type=(NSUInteger)c[2].integerValue;a.index=(NSUInteger)c[3].integerValue;
+   a.active=c[4].integerValue!=0;a.access=(NSUInteger)c[5].integerValue;
+   if(a.type==0 && c.count>=10){a.bufferAlignment=(NSUInteger)c[6].longLongValue;a.bufferDataSize=(NSUInteger)c[7].longLongValue;
+    a.bufferDataType=(MTLDataType)c[8].integerValue;if(c[9].integerValue){a.structType=[NBReflStruct new];a.structType.list=[NSMutableArray array];}}
+   else if(a.type==2 && c.count>=10){a.textureType=(NSUInteger)c[6].integerValue;a.textureDataType=(MTLDataType)c[7].integerValue;
+    a.depthTexture=c[8].integerValue!=0;a.arrayLength=(NSUInteger)c[9].integerValue;}
+   else if(a.type==1 && c.count>=8){a.threadgroupMemoryAlignment=(NSUInteger)c[6].longLongValue;a.threadgroupMemoryDataSize=(NSUInteger)c[7].longLongValue;}
+   if(!a.arrayLength)a.arrayLength=1;
+   [out addObject:a];last=a;
+  } else if(c.count>=7 && [c[0] isEqualToString:@"M"] && last.structType){
+   NBReflMember *m=[NBReflMember new];m.name=c[1];m.offset=(NSUInteger)c[2].longLongValue;m.dataType=(MTLDataType)c[3].integerValue;
+   if(c[4].integerValue){NBReflArray *arr=[NBReflArray new];arr.arrayLength=(NSUInteger)c[4].integerValue;arr.elementType=(MTLDataType)c[5].integerValue;
+    arr.stride=(NSUInteger)c[6].longLongValue;m.array=arr;}
+   [last.structType.list addObject:m];
+  }
+ }
+ return out;
+}
 // 2026-12-12: MTLVertexAttribute / MTLAttribute as vertexAttributes and stageInputAttributes answer them (MTLVertexAttribute's
 // getters: isActive, isPatchData, isPatchControlPointData). From Project Relish's adrenometal-vattr (MIT).
 @interface NBAttribute : NSObject
@@ -458,7 +562,7 @@ static std::string quartzCoreCallers();
   noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,lastError()]);
   if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",lastError()]);return nil;
  }
- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+ NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);function.library=self;
  function.constantsText=text;if(error)*error=nil;return (id<MTLFunction>)function;
 }
 - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
@@ -486,7 +590,7 @@ static std::string quartzCoreCallers();
  const uint64_t functionBegan=nowUs();
  NmbFunction *handle=name?nmb_function_new(_handle,name.UTF8String):nullptr;gTimeFunction.add(functionBegan);
  if(!handle)return nil;
- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+ NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);function.library=self;
  return (id<MTLFunction>)function;
 }
 @end
@@ -1060,7 +1164,26 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
    (unsigned long)t.pixelFormat,(unsigned long long)gPresentShown.load(),(unsigned long long)gPresentDropped.load());
  }
  [self addCompletedHandler:^(id<MTLCommandBuffer> cb){
-  if(cb.status==MTLCommandBufferStatusCompleted){gPresentShown++;@try{how(drawable);}@catch(NSException *e){NBLOG(@"native-metal: present: %@",e);}}
+  if(cb.status==MTLCommandBufferStatusCompleted){
+   const uint64_t shown=++gPresentShown;
+   // 2026-12-13 diagnostics (Minecraft black on relish-metal with every drawable shown): every 300th shown drawable,
+   // 64 points of its surface, how many are not black (a frame drawn into it, or not)
+   if(shown==30 || shown%300==0){
+    id<MTLTexture> t=[(id)drawable respondsToSelector:@selector(texture)]?[(id)drawable texture]:nil;
+    IOSurfaceRef sf=[(id)t isKindOfClass:[NBTexture class]]?((NBTexture *)t).surface:nullptr;
+    if(sf && IOSurfaceGetBytesPerElement(sf)==4){
+     const uint8_t *base=(const uint8_t *)IOSurfaceGetBaseAddress(sf);const size_t row=IOSurfaceGetBytesPerRow(sf);
+     const size_t W=IOSurfaceGetWidth(sf),H=IOSurfaceGetHeight(sf);unsigned lit=0;uint32_t any=0;
+     for(unsigned yy=0;yy<8;yy++)for(unsigned xx=0;xx<8;xx++){
+      uint32_t px;memcpy(&px,base+(H*(2*yy+1)/16)*row+(W*(2*xx+1)/16)*4,4);
+      if(px&0x00ffffffu){lit++;if(!any)any=px;}
+     }
+     NBLOG(@"native-metal: drawable #%llu surface %#x %zux%zu: %u/64 points not black (first %#x)",(unsigned long long)shown,
+      IOSurfaceGetID(sf),W,H,lit,any);
+    }
+   }
+   @try{how(drawable);}@catch(NSException *e){NBLOG(@"native-metal: present: %@",e);}
+  }
   else {const uint64_t d=++gPresentDropped;if(d<=3 || d%600==0)NBLOG(@"native-metal: drawable dropped: command buffer status %ld error %@",(long)cb.status,cb.error);}
  }];
 }
@@ -1668,6 +1791,44 @@ static char sweetMemoryOwnerKey;
  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
  NBLibrary *library=[NBLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLLibrary>)library;
 }
+// 2026-12-13 (Minecraft compiles its shaders from source; the call went to Apple's _MTLDevice and gave a library our
+// pipelines cannot use: no pipeline, no draw, black frames). As Project Relish's iOS 16 frontend (MIT): iOS's own
+// compiler service compiles through the inherited implementation, and the metallib it made (its library's
+// libraryDataContents SPI) is opened again through newLibraryWithData: here.
+static id<MTLLibrary> bridgeCompiledLibrary(id device,id<MTLLibrary> nativeLibrary,NSError **error) {
+ if(!nativeLibrary)return nil;
+ SEL contents=sel_registerName("libraryDataContents");
+ if(![(id)nativeLibrary respondsToSelector:contents]){if(error)*error=nbError(@"the system compiler did not expose compiled metallib data");return nil;}
+ NSData *bytes=((NSData *(*)(id,SEL))objc_msgSend)((id)nativeLibrary,contents);
+ if(!bytes.length){if(error)*error=nbError(@"the system compiler returned an empty metallib");return nil;}
+ NSData *retained=[bytes copy];
+ dispatch_data_t data=dispatch_data_create(retained.bytes,retained.length,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{(void)retained;});
+ return [(id<MTLDevice>)device newLibraryWithData:data error:error];
+}
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+ struct objc_super superInfo={self,class_getSuperclass(object_getClass(self))};
+ NSError *compileError=nil;
+ id<MTLLibrary> nativeLibrary=((id<MTLLibrary> (*)(struct objc_super *,SEL,NSString *,MTLCompileOptions *,NSError **))objc_msgSendSuper)(
+  &superInfo,@selector(newLibraryWithSource:options:error:),source,options,&compileError);
+ if(!nativeLibrary){
+  static std::atomic<uint32_t> said{0};
+  if(said++<8)NBLOG(@"native-metal: source library: the system compiler refused: %@",compileError);
+  if(error)*error=compileError;return nil;
+ }
+ const uint64_t began=nowUs();
+ id<MTLLibrary> library=bridgeCompiledLibrary(self,nativeLibrary,error);gTimeLibrary.add(began);
+ static std::atomic<uint32_t> made{0};
+ if(made++<3)NBLOG(@"native-metal: source library %s (%lu bytes of source)",library?"made":"refused",(unsigned long)source.length);
+ return library;
+}
+- (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options completionHandler:(MTLNewLibraryCompletionHandler)handler {
+ if(!handler)return;
+ id me=self;
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+  NSError *error=nil;id<MTLLibrary> library=[(id<MTLDevice>)me newLibraryWithSource:source options:options error:&error];
+  handler(library,error);
+ });
+}
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
  NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;if(!bytes)return nil;
  const uint64_t libraryBegan=nowUs();
@@ -1714,9 +1875,67 @@ static char sweetMemoryOwnerKey;
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
 }
+// 2026-12-13: the asynchronous forms (Minecraft made no pipeline and no draw on either driver, its frames black: these
+// went to Apple's _MTLDevice, whose handlers never came). Made with the synchronous call on a background queue, the
+// handler called there, as Metal calls it on a queue of its own.
+static dispatch_queue_t compileQueue(void) {
+ static dispatch_queue_t q;static dispatch_once_t once;
+ dispatch_once(&once,^{q=dispatch_queue_create("sweet.metal.compile",DISPATCH_QUEUE_CONCURRENT);});
+ return q;
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
+ if(!handler)return;
+ MTLRenderPipelineDescriptor *copy=[d copy];id me=self;
+ dispatch_async(compileQueue(),^{
+  NSError *error=nil;id<MTLRenderPipelineState> s=[(id<MTLDevice>)me newRenderPipelineStateWithDescriptor:copy options:MTLPipelineOptionNone reflection:nil error:&error];
+  handler(s,error);
+ });
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
+ if(!handler)return;
+ MTLRenderPipelineDescriptor *copy=[d copy];id me=self;
+ dispatch_async(compileQueue(),^{
+  NSError *error=nil;id<MTLRenderPipelineState> s=[(id<MTLDevice>)me newRenderPipelineStateWithDescriptor:copy options:options reflection:nil error:&error];
+  handler(s,nil,error);
+ });
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
+ if(!handler)return;
+ id me=self;
+ dispatch_async(compileQueue(),^{
+  NSError *error=nil;id<MTLComputePipelineState> s=[(id<MTLDevice>)me newComputePipelineStateWithFunction:function error:&error];
+  handler(s,error);
+ });
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
+                          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+ if(!handler)return;
+ id me=self;
+ dispatch_async(compileQueue(),^{
+  NSError *error=nil;id<MTLComputePipelineState> s=[(id<MTLDevice>)me newComputePipelineStateWithFunction:function options:options reflection:nil error:&error];
+  handler(s,nil,error);
+ });
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+ if(!handler)return;
+ MTLComputePipelineDescriptor *copy=[d copy];id me=self;
+ dispatch_async(compileQueue(),^{
+  NSError *error=nil;id<MTLComputePipelineState> s=[(id<MTLDevice>)me newComputePipelineStateWithDescriptor:copy options:options reflection:nil error:&error];
+  handler(s,nil,error);
+ });
+}
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
- if(reflection)*reflection=nil;
+ {static std::atomic<uint32_t> said{0};const uint32_t k=said++;   // 2026-12-13 diagnostics: what apps ask (Minecraft recreates)
+  if(k<6 || k%5000==0)NBLOG(@"native-metal: render pipeline #%u asked: options %#lx reflection %s, vertex %@ fragment %@",k+1,
+   (unsigned long)options,reflection?"wanted":"not wanted",d.vertexFunction.name,d.fragmentFunction.name);}
+ if(reflection){
+  // autoreleased, as Metal's MTLAutoreleasedRenderPipelineReflection
+  NBReflPipeline *r=[NBReflPipeline new];r.vertexArguments=reflectionArguments(d.vertexFunction);r.fragmentArguments=reflectionArguments(d.fragmentFunction);
+  *reflection=(MTLRenderPipelineReflection *)r;
+ }
  auto *p=new NmbRenderPipelineDescriptor();
  if(!renderDescriptor(d,p,error)){delete p;return nil;}
  std::vector<NmbBinaryArchive *> archives;
@@ -1858,6 +2077,34 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  class_addProtocol([NBQueue class],@protocol(MTLCommandQueue));
  class_addProtocol([NBCommandBuffer class],@protocol(MTLCommandBuffer));
  if(Protocol *bp=objc_getProtocol("MTLBufferSPI"))class_addProtocol([NBBuffer class],bp);
+ // 2026-12-13 diagnostics (`touch /var/local/mtl2-trace-device`): every _MTLDevice method this class does not answer
+ // itself goes through forwardInvocation: below, which logs its selector once and calls Apple's implementation, to find
+ // what an app waits on there (Minecraft: no pipeline, no draw, black frames, no refusal).
+ if(access("/var/local/mtl2-trace-device",F_OK)==0){
+  unsigned n=0;unsigned traced=0;
+  for(Class c=base;c && c!=[NSObject class];c=class_getSuperclass(c)){
+   Method *ms=class_copyMethodList(c,&n);
+   for(unsigned i=0;i<n;i++){
+    SEL sel=method_getName(ms[i]);const char *name=sel_getName(sel);
+    if(!strncmp(name,".cxx",4) || !strcmp(name,"dealloc") || !strcmp(name,"retain") || !strcmp(name,"release") ||
+       !strcmp(name,"autorelease") || !strcmp(name,"retainCount") || !strcmp(name,"forwardInvocation:") ||
+       !strcmp(name,"methodSignatureForSelector:") || !strcmp(name,"respondsToSelector:") || !strcmp(name,"class") ||
+       !strcmp(name,"isKindOfClass:") || !strcmp(name,"conformsToProtocol:") || !strcmp(name,"_tryRetain") || !strcmp(name,"_isDeallocating"))continue;
+    if(class_addMethod(cls,sel,(IMP)_objc_msgForward,method_getTypeEncoding(ms[i])))traced++;
+   }
+   free(ms);
+  }
+  static Class traceBase;traceBase=base;
+  class_addMethod(cls,@selector(forwardInvocation:),imp_implementationWithBlock(^(id me,NSInvocation *inv){
+   static std::mutex lock;static NSMutableSet *said;
+   {std::lock_guard<std::mutex> g(lock);if(!said)said=[NSMutableSet set];
+    NSString *name=NSStringFromSelector(inv.selector);
+    if(![said containsObject:name]){[said addObject:name];NBLOG(@"native-metal: device trace: %@ (Apple's)",name);}}
+   IMP imp=class_getMethodImplementation(traceBase,inv.selector);
+   ((void (*)(id,SEL,IMP))objc_msgSend)(inv,sel_registerName("invokeUsingIMP:"),imp);
+  }),"v24@0:8@16");
+  NBLOG(@"native-metal: device trace on: %u of Apple's methods logged on first use",traced);
+ }
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
  return gDeviceObject;

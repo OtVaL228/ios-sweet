@@ -758,6 +758,19 @@ userland/gpu/eagl.c, which backboardd's Mesa library keeps). Everything is in /u
   drawing (the Mojang splash was its blit). Open: which device call it makes instead (methods we do not override go to
   Apple's _MTLDevice and may return nil quietly).
 
+### Minecraft draws (2026-12-13, metal2vulkan bridge)
+
+Black with every frame shown: the frontend's diagnostics (64 points of each drawable's surface, "N/64 points not black";
+telemetry D = draws) showed 0 draws and no pipeline. An opt-in trace (`touch /var/local/mtl2-trace-device`: every Apple
+_MTLDevice method the frontend does not answer logs its selector once) found newLibraryWithSource:options:error: going to
+Apple's implementation. Now (as Project Relish's iOS 16 frontend, MIT) the inherited call compiles with iOS's own compiler
+service and the metallib it made (libraryDataContents) is reopened through the bridge; async forms of the pipeline and
+library calls added. Then Minecraft recreated its render pipelines forever (~240/s, options 0x2 =
+MTLPipelineOptionBufferTypeInfo): bgfx reads its uniforms from the pipeline reflection, which was nil. The bridge now
+exports a function's reflection as text (nmb_library_reflection_text over metal2vulkan's FunctionReflection) and the
+frontend builds MTLRenderPipelineReflection (vertex/fragment arguments and bindings, buffer struct members, arrays).
+Result on the bridge: 12 pipelines, 118877 draws in the first window, drawables 59-64/64 lit with changing colours.
+
 ## Files app
 
 On My iPhone is FileProvider's LocalStorage domain on FPFS, which iOS 16

@@ -26,7 +26,7 @@ declared = re.findall(r'native\("(nmb_\w+)"\)', c)
 # (nmb_texture_new_on_surface: relish-metal's takes the device first and has no YCbCr support yet)
 INCOMPATIBLE = ['nmb_texture_new_on_surface']
 missing = [n for n in declared if n not in have or n in INCOMPATIBLE]
-FAIL = {'NmbTexture *': 'NULL', 'int32_t': '-1', 'bool': 'false'}
+FAIL = {'NmbTexture *': 'NULL', 'int32_t': '-1', 'bool': 'false', 'size_t': '0'}
 
 helper = '''
 /* ios-sweet: a function relish-metal does not have (ours only): NULL, also in a relish-metal process */
