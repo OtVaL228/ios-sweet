@@ -56,7 +56,7 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   the render pass (attachments) are longer there with the same prefix, so relish-metal gets zero-padded copies
   (copied back for nmb_texture_describe); nmb_texture_new_on_surface has another signature there (device first, no
   YCbCr): answered NULL under relish-metal. relish-metal's nmb_function_attribute_count/_at were stubs: implemented
-  (userland/metal2/relish-attributes.patch, on relish-gpu's metal/src). The frontend now also declares MTLFunction,
+  (now in userland/metal2/relish-sweet.patch). The frontend now also declares MTLFunction,
   MTLLibrary, the pipeline/sampler/depth-stencil states, MTLHeap, events, fence, queue, command buffer
   ("vertexFunction is not a MTLFunction." from Apple's descriptor setters).
   Phone: Relish's relish_mtltest.m built for iOS as /var/local/bin/mtltest (system Metal.framework, our plugin):
@@ -79,6 +79,15 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   frame): "setDepthBias: depth bias is not supported yet" (nmb_render_set_depth_bias, a stub); then cube textures
   (type 5). Also: while Minecraft runs, SweetSurface refuses its 11 MB drawables with kIOReturnNoMemory (0xe00002bd)
   after a while: look for a surface leak. relish-metal at this point: Minecraft runs, every drawable dropped.
+
+- 2026-12-13: relish-metal changes, all in userland/metal2/relish-sweet.patch (`git apply` in relish-gpu; the arm64
+  trampolines stay in relish-pac-arm64.patch, Mesa in relish-mesa-0016-*.patch): vertex attributes; depth bias
+  (rg_set_depth_bias: gallium polygon offset, biased rasterizer states cached by settings and bias, reset per pass;
+  RenderCmd::DepthBias); copyFromBuffer:toTexture: / copyFromTexture:toBuffer: (BlitCmd::BufferToTexture /
+  TextureToBuffer, replayed through Texture::replace_region / get_bytes with the buffer's CPU bytes). relish-metalbench
+  still 30/30, relish-mtltest PASS on relish-metal.
+  Minecraft on relish-metal: drawables shown 2996, dropped 3 in a minute (was every one dropped). Left: "texture type
+  5 is not supported yet" (cube textures), whose blits then fail ("missing or foreign blit texture").
 
 ## Licences
 

@@ -1,0 +1,404 @@
+diff --git a/metal/src/ffi.rs b/metal/src/ffi.rs
+index f993668..d358eda 100644
+--- a/metal/src/ffi.rs
++++ b/metal/src/ffi.rs
+@@ -316,6 +316,7 @@ extern "C" {
+     );
+     pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
+     pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
++    pub fn rg_set_depth_bias(dev: *mut rg_device, units: f32, scale: f32, clamp: f32);
+     pub fn rg_dsa_create(dev: *mut rg_device, desc: *const rg_dsa_desc) -> *mut rg_dsa;
+     pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
+     pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
+diff --git a/metal/src/lib.rs b/metal/src/lib.rs
+index 7a0234e..281cd19 100644
+--- a/metal/src/lib.rs
++++ b/metal/src/lib.rs
+@@ -252,6 +252,13 @@ impl Library {
+     pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
+         self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
+     }
++    /// ios-sweet: `vertexAttributes` (stage_input false) or `stageInputAttributes` of function `name`: None (nil) for a
++    /// function without them, as Metal. bgfx (Minecraft) builds its vertex descriptors from vertexAttributes.
++    pub fn attributes(&self, name: &str, stage_input: bool) -> Result<Option<Vec<metal2vulkan::reflection::Attribute>>> {
++        let props = self.inner.function(name)?.properties(&Budget::standard())?;
++        let list = if stage_input { props.stage_input_attributes() } else { props.vertex_attributes() };
++        Ok(list.map(<[metal2vulkan::reflection::Attribute]>::to_vec))
++    }
+     /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
+     pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
+         let mut d = FunctionDescriptor::new(self.inner.function(name)?);
+diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
+index 5845dc0..2f0b9b1 100644
+--- a/metal/src/nmb.rs
++++ b/metal/src/nmb.rs
+@@ -206,6 +206,7 @@ enum RenderCmd {
+     Raster(CullMode, Winding, bool),
+     StencilRef(u32, u32),
+     BlendColor([f32; 4]),
++    DepthBias([f32; 3]),
+     Draw(PrimitiveType, u32, u32, u32, u32),
+     DrawIndexed(PrimitiveType, u32, IndexType, Buffer, u64, u32, i32, u32),
+     DrawIndirect(PrimitiveType, Buffer, u64),
+@@ -216,6 +217,10 @@ enum BlitCmd {
+     CopyBuffer(Buffer, u64, Buffer, u64, u64),
+     Fill(Buffer, u64, u64, u8),
+     CopyTexture(Texture, u32, u32, [u32; 3], [u32; 3], Texture, u32, u32, [u32; 3]),
++    /// ios-sweet: copyFromBuffer:...toTexture: (buffer, offset, bytes per row, per image, size, texture, slice, level,
++    /// origin) and copyFromTexture:...toBuffer: (texture, slice, level, origin, size, buffer, offset, per row, per image)
++    BufferToTexture(Buffer, u64, u32, u32, [u32; 3], Texture, u32, u32, [u32; 3]),
++    TextureToBuffer(Texture, u32, u32, [u32; 3], [u32; 3], Buffer, u64, u32, u32),
+ }
+ 
+ enum Recorded {
+@@ -693,6 +698,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
+ }
+ 
+ /// MTLFunctionType: 1 vertex, 2 fragment, 3 kernel, 5 visible, 7 mesh, 8 object
++// ios-sweet (guacamole): MTLFunction's vertexAttributes / stageInputAttributes, with the signature of our bridge
++// (userland/metal2/bridge/NativeMetalObjects.h; Project Relish's adrenometal-vattr). -1: nil.
++#[no_mangle]
++pub unsafe extern "C" fn nmb_function_attribute_count(f: *const NmbFunction, stage_input: bool) -> i32 {
++    entry(-1, || {
++        let f = unsafe { obj(f, "function") }?;
++        Ok(f.lib.attributes(&f.name, stage_input)?.map_or(-1, |l| l.len() as i32))
++    })
++}
++
++/// Attribute `at`: its name (NUL-terminated in `capacity` bytes), `[[attribute(n)]]`, MTLDataType, flags (1 active,
++/// 2 patch data, 4 patch control point data).
++#[no_mangle]
++pub unsafe extern "C" fn nmb_function_attribute_at(f: *const NmbFunction, stage_input: bool, at: u32, name: *mut c_char,
++                                                   capacity: usize, index: *mut u64, data_type: *mut u64, flags: *mut u32) -> bool {
++    entry(false, || {
++        let f = unsafe { obj(f, "function") }?;
++        let list = f.lib.attributes(&f.name, stage_input)?.ok_or("no attributes")?;
++        let a = list.get(at as usize).ok_or("no such attribute")?;
++        if name.is_null() || capacity == 0 || index.is_null() || data_type.is_null() || flags.is_null() {
++            return Err("null out".into());
++        }
++        let bytes = a.name().as_bytes();
++        let n = bytes.len().min(capacity - 1);
++        unsafe {
++            std::ptr::copy_nonoverlapping(bytes.as_ptr(), name as *mut u8, n);
++            *name.add(n) = 0;
++            *index = u64::from(a.attribute_index());
++            *data_type = u64::from(a.attribute_type().as_raw());
++            *flags = u32::from(a.is_active()) | (u32::from(a.is_patch_data()) << 1) | (u32::from(a.is_patch_control_point_data()) << 2);
++        }
++        Ok(true)
++    })
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
+     match unsafe { f.as_ref() }.map(|f| f.stage) {
+@@ -1180,6 +1220,14 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+                             tex(s, &mut add);
+                             tex(d, &mut add);
+                         }
++                        BlitCmd::BufferToTexture(b, _, _, _, _, t, ..) => {
++                            add(b);
++                            tex(t, &mut add);
++                        }
++                        BlitCmd::TextureToBuffer(t, _, _, _, _, b, ..) => {
++                            tex(t, &mut add);
++                            add(b);
++                        }
+                     }
+                 }
+             }
+@@ -1233,6 +1281,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+                                 }
+                                 RenderCmd::StencilRef(f, b) => enc.set_stencil_reference_values(*f, *b),
+                                 RenderCmd::BlendColor(c) => enc.set_blend_color(*c),
++                                RenderCmd::DepthBias(b) => enc.set_depth_bias(b[0], b[1], b[2]),
+                                 RenderCmd::Draw(ty, start, count, inst, base) => enc.draw_primitives(*ty, *start, *count, *inst, *base),
+                                 RenderCmd::DrawIndexed(ty, count, it, ib, off, inst, bv, bi) => {
+                                     enc.draw_indexed_primitives(*ty, *count, *it, ib, *off, *inst, *bv, *bi)
+@@ -1253,6 +1302,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+                 keep.push(Recorded::Render(pass, cmds));
+             }
+             Recorded::Blit(cmds) => {
++                let mut blit_err: Option<String> = None;
+                 let mut enc = cb.blit_command_encoder();
+                 for c in &cmds {
+                     match c {
+@@ -1261,9 +1311,29 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+                         BlitCmd::CopyTexture(s, ss, sl, so, size, d, ds, dl, dorig) => {
+                             enc.copy_from_texture(s, *ss, *sl, *so, *size, d, *ds, *dl, *dorig)
+                         }
++                        // ios-sweet: through gallium transfers (Texture::replace_region / get_bytes) with the buffer's
++                        // CPU bytes, at replay: right for buffers the CPU filled; a GPU write to the source earlier in the
++                        // same command buffer is not seen yet
++                        BlitCmd::BufferToTexture(b, off, bpr, bpi, size, t, slice, level, origin) => {
++                            let len = b.length().saturating_sub(*off) as usize;
++                            let bytes = unsafe { std::slice::from_raw_parts(b.contents().add(*off as usize), len) };
++                            if let Err(e) = t.replace_region(Region { origin: *origin, size: *size }, *level, *slice, bytes, *bpr, *bpi) {
++                                blit_err.get_or_insert(format!("copyFromBuffer:toTexture: {e}"));
++                            }
++                        }
++                        BlitCmd::TextureToBuffer(t, slice, level, origin, size, b, off, bpr, bpi) => {
++                            let len = b.length().saturating_sub(*off) as usize;
++                            let bytes = unsafe { std::slice::from_raw_parts_mut(b.contents().add(*off as usize), len) };
++                            if let Err(e) = t.get_bytes(bytes, *bpr, *bpi, Region { origin: *origin, size: *size }, *level, *slice) {
++                                blit_err.get_or_insert(format!("copyFromTexture:toBuffer: {e}"));
++                            }
++                        }
+                     }
+                 }
+                 enc.end_encoding();
++                if let Some(e) = blit_err {
++                    cb.set_error(e);
++                }
+                 keep.push(Recorded::Blit(cmds));
+             }
+         }
+@@ -1778,14 +1848,13 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
+     })
+ }
+ 
+-/// Only no bias yet.
++/// ios-sweet: recorded, replayed as gallium's polygon offset (relish_gallium.c rg_set_depth_bias).
+ #[no_mangle]
+-pub unsafe extern "C" fn nmb_render_set_depth_bias(_e: *mut NmbEncoder, bias: f32, slope_scale: f32, _clamp: f32) -> bool {
+-    if bias != 0.0 || slope_scale != 0.0 {
+-        set_error("depth bias is not supported yet");
+-        return false;
+-    }
+-    true
++pub unsafe extern "C" fn nmb_render_set_depth_bias(e: *mut NmbEncoder, bias: f32, slope_scale: f32, clamp: f32) -> bool {
++    entry(false, || {
++        render_cmds(e)?.push(RenderCmd::DepthBias([bias, slope_scale, clamp]));
++        Ok(true)
++    })
+ }
+ 
+ /// The store actions: gallium always stores what a pass drew.
+@@ -1921,6 +1990,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
+     })
+ }
+ 
++
++/// ios-sweet: copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:... (Minecraft's
++/// texture uploads), recorded and replayed as a gallium transfer.
++#[no_mangle]
++pub unsafe extern "C" fn nmb_blit_buffer_to_texture(e: *mut NmbEncoder, b: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
++                                                    bytes_per_image: u64, size: *const u64, t: *mut NmbTexture, slice: u64,
++                                                    level: u64, origin: *const u64) -> bool {
++    entry(false, || {
++        let buf = unsafe { obj(b, "source") }?.buf.clone();
++        let tex = unsafe { obj(t, "destination") }?.tex.clone();
++        blit_cmds(e)?.push(BlitCmd::BufferToTexture(buf, offset, bytes_per_row as u32, bytes_per_image as u32, three(size)?, tex,
++                                                    slice as u32, level as u32, three(origin)?));
++        Ok(true)
++    })
++}
++
++/// ios-sweet: copyFromTexture:...toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:
++#[no_mangle]
++pub unsafe extern "C" fn nmb_blit_texture_to_buffer(e: *mut NmbEncoder, t: *mut NmbTexture, slice: u64, level: u64,
++                                                    origin: *const u64, size: *const u64, b: *mut NmbBuffer, offset: u64,
++                                                    bytes_per_row: u64, bytes_per_image: u64) -> bool {
++    entry(false, || {
++        let tex = unsafe { obj(t, "source") }?.tex.clone();
++        let buf = unsafe { obj(b, "destination") }?.buf.clone();
++        blit_cmds(e)?.push(BlitCmd::TextureToBuffer(tex, slice as u32, level as u32, three(origin)?, three(size)?, buf, offset,
++                                                    bytes_per_row as u32, bytes_per_image as u32));
++        Ok(true)
++    })
++}
++
+ // ---- answers with nothing behind them yet -----------------------------------------------------------------------
+ 
+ /// The frontend's command buffers name what they keep alive until completion; recorded commands already hold every
+diff --git a/metal/src/nmb_stubs.rs b/metal/src/nmb_stubs.rs
+index 8aca506..ba5e57d 100644
+--- a/metal/src/nmb_stubs.rs
++++ b/metal/src/nmb_stubs.rs
+@@ -361,18 +361,6 @@ pub unsafe extern "C" fn nmb_function_constant_at(_a0: *mut c_void, _a1: u32, _a
+     false
+ }
+ 
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_function_attribute_count(_a0: *mut c_void) -> i32 {
+-    missing("nmb_function_attribute_count");
+-    0
+-}
+-
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_function_attribute_at(_a0: *mut c_void, _a1: u32, _a2: *mut c_void, _a3: usize, _a4: *mut c_void) -> usize {
+-    missing("nmb_function_attribute_at");
+-    0
+-}
+-
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_function_new_zero_constants(_a0: *mut c_void, _a1: *mut c_void) -> *mut c_void {
+     missing("nmb_function_new_zero_constants");
+@@ -609,18 +597,6 @@ pub unsafe extern "C" fn nmb_render_draw_patches(_a0: *mut c_void, _a1: u32, _a2
+     false
+ }
+ 
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_blit_buffer_to_texture(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64, _a4: u64, _a5: *mut c_void, _a6: *mut c_void, _a7: u64, _a8: u64, _a9: *mut c_void) -> bool {
+-    missing("nmb_blit_buffer_to_texture");
+-    false
+-}
+-
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_blit_texture_to_buffer(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64, _a4: *mut c_void, _a5: *mut c_void, _a6: *mut c_void, _a7: u64, _a8: u64, _a9: u64) -> bool {
+-    missing("nmb_blit_texture_to_buffer");
+-    false
+-}
+-
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_blit_buffer_to_texture_options(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64, _a4: u64, _a5: *mut c_void, _a6: *mut c_void, _a7: u64, _a8: u64, _a9: *mut c_void, _a10: u64) -> bool {
+     missing("nmb_blit_buffer_to_texture_options");
+diff --git a/metal/src/render.rs b/metal/src/render.rs
+index ab736c4..e8616a6 100644
+--- a/metal/src/render.rs
++++ b/metal/src/render.rs
+@@ -684,6 +684,10 @@ impl RenderCommandEncoder<'_> {
+     pub fn set_triangle_fill_lines(&mut self, lines: bool) {
+         self.raster(2, lines as u32)
+     }
++    /// `setDepthBias:slopeScale:clamp:` (ios-sweet)
++    pub fn set_depth_bias(&mut self, bias: f32, slope_scale: f32, clamp: f32) {
++        unsafe { rg_set_depth_bias(self.cb.dev.0.raw, bias, slope_scale, clamp) }
++    }
+     /// `setDepthClipMode:` (false: clip, true: clamp)
+     pub fn set_depth_clamp(&mut self, clamp: bool) {
+         self.raster(3, clamp as u32)
+diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
+index 118a3cb..e603fd1 100644
+--- a/src/gallium/relish_gallium.c
++++ b/src/gallium/relish_gallium.c
+@@ -52,6 +52,12 @@ struct rg_device {
+    void *velems;
+    void *dsa_off;
+    void *rast[64];
++   /* ios-sweet: the encoder's raster settings (rg_set_raster) and depth bias (rg_set_depth_bias); biased rasterizer
++    * states are cached by settings and bias (small: a game uses a few biases) */
++   uint32_t raster_args[4];
++   float bias[3];
++   struct { uint32_t key; float bias[3]; void *state; } rast_bias[16];
++   uint32_t rast_bias_next;
+    /* the current render pass: its sample count (the rasterizer's multisample bit) and its resolves */
+    uint32_t pass_samples;
+    struct {
+@@ -141,6 +147,9 @@ rg_device_destroy(rg_device *dev)
+    for (unsigned i = 0; i < ARRAY_SIZE(dev->rast); i++)
+       if (dev->rast[i])
+          dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast[i]);
++   for (unsigned i = 0; i < 16; i++)
++      if (dev->rast_bias[i].state)
++         dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast_bias[i].state);
+    dev->ctx->destroy(dev->ctx);
+    dev->screen->destroy(dev->screen);
+    driDestroyOptionInfo(&dev->driconf_info);
+@@ -1124,12 +1133,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+ #define RG_WINDING_FLIP 0
+ #endif
+ 
+-void
+-rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp)
++static void
++raster_state(rg_device *dev, unsigned key, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp,
++             unsigned ms, const float *bias, void **out)
+ {
+-   unsigned ms = dev->pass_samples > 1;
+-   unsigned key = (cull & 3) | (winding & 1) << 2 | (fill & 1) << 3 | (depth_clamp & 1) << 4 | ms << 5;
+-   if (!dev->rast[key]) {
++   {
+       struct pipe_rasterizer_state rs = {0};
+       /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
+        * .5, the first vertex provoking */
+@@ -1150,9 +1158,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+       rs.point_quad_rasterization = 1;
+       rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
+       rs.multisample = ms;
+-      dev->rast[key] = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
++      /* ios-sweet: Metal's setDepthBias:slopeScale:clamp: (constant bias in the depth format's smallest steps, as
++       * gallium's offset_units; a slope scale; a clamp, 0 none) on every primitive type */
++      if (bias && (bias[0] != 0.0f || bias[1] != 0.0f)) {
++         rs.offset_tri = rs.offset_line = rs.offset_point = 1;
++         rs.offset_units = bias[0];
++         rs.offset_scale = bias[1];
++         rs.offset_clamp = bias[2];
++         rs.offset_units_unscaled = 0;
++      }
++      *out = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
++   }
++}
++
++static void
++raster_bind(rg_device *dev)
++{
++   const uint32_t *a = dev->raster_args;
++   unsigned ms = dev->pass_samples > 1;
++   unsigned key = (a[0] & 3) | (a[1] & 1) << 2 | (a[2] & 1) << 3 | (a[3] & 1) << 4 | ms << 5;
++   if (dev->bias[0] == 0.0f && dev->bias[1] == 0.0f) {
++      if (!dev->rast[key])
++         raster_state(dev, key, a[0], a[1], a[2], a[3], ms, NULL, &dev->rast[key]);
++      dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
++      return;
+    }
+-   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
++   for (unsigned i = 0; i < 16; i++) {
++      if (dev->rast_bias[i].state && dev->rast_bias[i].key == key && !memcmp(dev->rast_bias[i].bias, dev->bias, sizeof dev->bias)) {
++         dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast_bias[i].state);
++         return;
++      }
++   }
++   unsigned slot = dev->rast_bias_next++ % 16;
++   void *made = NULL, *old = dev->rast_bias[slot].state;
++   raster_state(dev, key, a[0], a[1], a[2], a[3], ms, dev->bias, &made);
++   dev->ctx->bind_rasterizer_state(dev->ctx, made);   /* bound first: the slot's old state may be the bound one */
++   if (old)
++      dev->ctx->delete_rasterizer_state(dev->ctx, old);
++   dev->rast_bias[slot].key = key;
++   memcpy(dev->rast_bias[slot].bias, dev->bias, sizeof dev->bias);
++   dev->rast_bias[slot].state = made;
++}
++
++void
++rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp)
++{
++   dev->raster_args[0] = cull;
++   dev->raster_args[1] = winding;
++   dev->raster_args[2] = fill;
++   dev->raster_args[3] = depth_clamp;
++   raster_bind(dev);
++}
++
++void
++rg_set_depth_bias(rg_device *dev, float units, float scale, float clamp)
++{
++   dev->bias[0] = units;
++   dev->bias[1] = scale;
++   dev->bias[2] = clamp;
++   raster_bind(dev);
+ }
+ 
+ void
+@@ -1244,6 +1308,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+    rg_set_blend_color(dev, zero);
+    rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
+    rg_set_scissor(dev, 0, 0, fb.width, fb.height);
++   dev->bias[0] = dev->bias[1] = dev->bias[2] = 0.0f;   /* ios-sweet: a pass starts unbiased (Metal's default) */
+    rg_set_raster(dev, 0, 0, 0, 0);
+    rg_bind_dsa(dev, NULL);
+    /* each color attachment its own clear color: one clear per attachment */
+diff --git a/src/gallium/relish_gallium.h b/src/gallium/relish_gallium.h
+index 7649573..8823c7f 100644
+--- a/src/gallium/relish_gallium.h
++++ b/src/gallium/relish_gallium.h
+@@ -172,6 +172,8 @@ void rg_set_blend_color(rg_device *dev, const float rgba[4]);
+ /* the encoder's rasterizer state: MTLCullMode (0 none, 1 front, 2 back), MTLWinding (0 clockwise, 1 ccw),
+  * MTLTriangleFillMode (0 fill, 1 lines), MTLDepthClipMode (0 clip, 1 clamp) */
+ void rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp);
++/* ios-sweet: setDepthBias:slopeScale:clamp: (0, 0: none); reset to none at each pass */
++void rg_set_depth_bias(rg_device *dev, float units, float scale, float clamp);
+ 
+ /* A render pass: one color attachment (may be NULL), an optional depth/stencil attachment; each cleared or not.
+  * Sets the viewport and scissor to the whole pass and the default rasterizer and depth/stencil state. */
