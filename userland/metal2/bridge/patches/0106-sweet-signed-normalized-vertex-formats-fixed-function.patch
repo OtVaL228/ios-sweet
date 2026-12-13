@@ -1,0 +1,25 @@
+diff --git a/crates/metal2vulkan/src/pipeline/link/vertex.rs b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+--- a/crates/metal2vulkan/src/pipeline/link/vertex.rs
++++ b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+@@ -90,9 +90,20 @@
+ ) -> Result<(vk::Format, bool), Error> {
+     let e = encoding(format)?;
+     match class_match(e, declared == IoNumeric::Float, attribute)? {
++        // ios-sweet 0106: only a signed *unnormalized* integer feeds a `uint` variable; a signed normalized
++        // format (Char4Normalized) is a float-class attribute that Vulkan's SNORM delivers as Metal does
++        // (c / 127 clamped to -1), so fixed-function input fetches it. Pulling it left Minecraft's
++        // pipelines to relish-metal, which has no pulled fetch, refused.
+         ClassMatch::Same => Ok((
+             vk_vertex_format(format)?,
+-            !matches!(e, Encoding::Int { signed: true, .. }),
++            !matches!(
++                e,
++                Encoding::Int {
++                    signed: true,
++                    normalized: false,
++                    ..
++                }
++            ),
+         )),
+         ClassMatch::IntToFloat => vk_scaled_vertex_format(format)
+             .map(|f| (f, true))

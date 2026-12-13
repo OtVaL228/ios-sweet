@@ -11,10 +11,35 @@ index f993668..d358eda 100644
      pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
      pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..281cd19 100644
+index 7a0234e..1634fee 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
-@@ -252,6 +252,13 @@ impl Library {
+@@ -68,6 +68,16 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
+         let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
+         p.optimal_tiling |= f;
+     }
++    // ios-sweet (2026-12-13): vertex formats. The Vulkan 1.2 floor gives R16G16_UINT no VERTEX_BUFFER and has no scaled
++    // formats, so metal2vulkan pulled Minecraft's UShort2-read-as-float and Char4Normalized attributes into the shader
++    // (refused here). The a6xx fetches all of these (freedreno fd6 vertex formats; relish_gallium.c vk_vertex_format).
++    for raw in [
++        9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 37, 38, 39, 40, 41, 42, 44, 64, 65, 70, 71, 72, 73, 74, 75, 76, 77,
++        78, 79, 80, 81, 82, 83, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
++    ] {
++        let p = d.formats.formats.entry(vk::Format::from_raw(raw)).or_insert_with(FormatProperties::default);
++        p.buffer |= vk::FormatFeatureFlags2::VERTEX_BUFFER;
++    }
+     // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
+     let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
+     for p in d.formats.formats.values_mut() {
+@@ -231,6 +241,7 @@ impl Texture {
+                 TextureType::D2Array => mtl::TextureType::Type2DArray,
+                 TextureType::D3 => mtl::TextureType::Type3D,
+                 TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
++                TextureType::Cube => mtl::TextureType::Cube,
+             },
+             mtl::PixelFormat::try_from(desc.pixel_format)?,
+         );
+@@ -252,6 +263,42 @@ impl Library {
      pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
          self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
      }
@@ -25,11 +50,62 @@ index 7a0234e..281cd19 100644
 +        let list = if stage_input { props.stage_input_attributes() } else { props.vertex_attributes() };
 +        Ok(list.map(<[metal2vulkan::reflection::Attribute]>::to_vec))
 +    }
++    /// ios-sweet (2026-12-13): the function's reflection as the text of our bridge's nmb_library_reflection_text (one
++    /// "B" line per binding, "M" lines for a buffer's struct members); None when the library carries none (Metal: nil).
++    /// bgfx (Minecraft) asks every render pipeline's reflection for its uniforms and remakes pipelines while it is nil.
++    pub fn reflection_text(&self, name: &str) -> Result<Option<String>> {
++        let Some(r) = self.inner.function(name)?.reflection(&Budget::standard())? else { return Ok(None) };
++        let mut t = String::new();
++        for b in r.bindings() {
++            t += &format!("B\t{}\t{}\t{}\t{}\t{}", b.name(), b.binding_type().as_raw(), b.index(), u8::from(b.is_used()),
++                          b.access().as_raw());
++            if let Some(buf) = b.buffer() {
++                t += &format!("\t{}\t{}\t{}\t{}\n", buf.buffer_alignment(), buf.buffer_data_size(), buf.buffer_data_type().as_raw(),
++                              u8::from(buf.buffer_struct_type().is_some()));
++                if let Some(st) = buf.buffer_struct_type() {
++                    for m in st.members() {
++                        let (len, elem, stride) = m.array_type().map_or((0, 0, 0), |a| (a.array_length(), a.element_type().as_raw(), a.stride()));
++                        t += &format!("M\t{}\t{}\t{}\t{}\t{}\t{}\n", m.name(), m.offset(), m.data_type().as_raw(), len, elem, stride);
++                    }
++                }
++            } else if let Some(tex) = b.texture() {
++                t += &format!("\t{}\t{}\t{}\t{}\n", tex.texture_type().as_raw(), tex.texture_data_type().as_raw(),
++                              u8::from(tex.is_depth_texture()), tex.array_length());
++            } else if let Some(tg) = b.threadgroup() {
++                t += &format!("\t{}\t{}\n", tg.threadgroup_memory_alignment(), tg.threadgroup_memory_data_size());
++            } else {
++                t.push('\n');
++            }
++        }
++        Ok(Some(t))
++    }
      /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
      pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
          let mut d = FunctionDescriptor::new(self.inner.function(name)?);
+@@ -339,6 +386,8 @@ pub enum TextureType {
+     D2Array = 1,
+     D3 = 2,
+     D2Multisample = 3,
++    /// ios-sweet (2026-12-13): six faces as layers 0..5 (Minecraft's sky/panorama)
++    Cube = 4,
+ }
+ 
+ /// MTLTextureUsage bits
+@@ -532,7 +581,11 @@ impl Texture {
+     fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
+         let d = &self.0.desc;
+         let s = self.level_size(level);
+-        let slices = if d.texture_type == TextureType::D2Array { d.array_length } else { 1 };
++        let slices = match d.texture_type {
++            TextureType::D2Array => d.array_length,
++            TextureType::Cube => 6,
++            _ => 1,
++        };
+         if level >= d.mipmap_level_count.max(1) || slice >= slices {
+             return Err(format!("level {level} / slice {slice} out of range").into());
+         }
 diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
-index 5845dc0..2f0b9b1 100644
+index 5845dc0..f3257db 100644
 --- a/metal/src/nmb.rs
 +++ b/metal/src/nmb.rs
 @@ -206,6 +206,7 @@ enum RenderCmd {
@@ -51,7 +127,43 @@ index 5845dc0..2f0b9b1 100644
  }
  
  enum Recorded {
-@@ -693,6 +698,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
+@@ -481,6 +486,7 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
+         3 => TextureType::D2Array,
+         4 => TextureType::D2Multisample,
+         7 => TextureType::D3,
++        5 => TextureType::Cube,
+         t => return Err(format!("texture type {t} is not supported yet").into()),
+     };
+     // MTLTextureSwizzle: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha; identity is R G B A = 2 3 4 5
+@@ -554,6 +560,7 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
+             TextureType::D2Array => 3,
+             TextureType::D2Multisample => 4,
+             TextureType::D3 => 7,
++            TextureType::Cube => 5,
+         },
+         format: d.pixel_format as u64,
+         width: d.width as u64,
+@@ -642,6 +649,19 @@ pub unsafe extern "C" fn nmb_library_function_name(l: *const NmbLibrary, index:
+     })
+ }
+ 
++/// ios-sweet: MTLRenderPipelineReflection's source, the signature of our bridge's (userland/metal2/bridge): the text's
++/// length (0: no reflection, nil), written up to `size`.
++#[no_mangle]
++pub unsafe extern "C" fn nmb_library_reflection_text(l: *const NmbLibrary, name: *const c_char, out: *mut c_char, size: usize) -> usize {
++    entry(0, || {
++        let name = unsafe { CStr::from_ptr(name.as_ref().ok_or("function name is null")?) }.to_str()?;
++        Ok(match unsafe { obj(l, "library") }?.lib.reflection_text(name)? {
++            Some(t) => copy_out(&t, out, size).max(1),
++            None => 0,
++        })
++    })
++}
++
+ fn function(lib: &Library, name: *const c_char, constants: FunctionConstantValues) -> Result<NmbFunction> {
+     let name = unsafe { CStr::from_ptr(name.as_ref().ok_or("function name is null")?) }.to_str()?.to_string();
+     let stage = lib.function_list().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| format!("no function {name}"))?;
+@@ -693,6 +713,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
  }
  
  /// MTLFunctionType: 1 vertex, 2 fragment, 3 kernel, 5 visible, 7 mesh, 8 object
@@ -93,7 +205,7 @@ index 5845dc0..2f0b9b1 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
      match unsafe { f.as_ref() }.map(|f| f.stage) {
-@@ -1180,6 +1220,14 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+@@ -1180,6 +1235,14 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
                              tex(s, &mut add);
                              tex(d, &mut add);
                          }
@@ -108,7 +220,7 @@ index 5845dc0..2f0b9b1 100644
                      }
                  }
              }
-@@ -1233,6 +1281,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1233,6 +1296,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                                  }
                                  RenderCmd::StencilRef(f, b) => enc.set_stencil_reference_values(*f, *b),
                                  RenderCmd::BlendColor(c) => enc.set_blend_color(*c),
@@ -116,7 +228,7 @@ index 5845dc0..2f0b9b1 100644
                                  RenderCmd::Draw(ty, start, count, inst, base) => enc.draw_primitives(*ty, *start, *count, *inst, *base),
                                  RenderCmd::DrawIndexed(ty, count, it, ib, off, inst, bv, bi) => {
                                      enc.draw_indexed_primitives(*ty, *count, *it, ib, *off, *inst, *bv, *bi)
-@@ -1253,6 +1302,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1253,6 +1317,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                  keep.push(Recorded::Render(pass, cmds));
              }
              Recorded::Blit(cmds) => {
@@ -124,7 +236,7 @@ index 5845dc0..2f0b9b1 100644
                  let mut enc = cb.blit_command_encoder();
                  for c in &cmds {
                      match c {
-@@ -1261,9 +1311,29 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1261,9 +1326,29 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                          BlitCmd::CopyTexture(s, ss, sl, so, size, d, ds, dl, dorig) => {
                              enc.copy_from_texture(s, *ss, *sl, *so, *size, d, *ds, *dl, *dorig)
                          }
@@ -154,7 +266,7 @@ index 5845dc0..2f0b9b1 100644
                  keep.push(Recorded::Blit(cmds));
              }
          }
-@@ -1778,14 +1848,13 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
+@@ -1778,14 +1863,13 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
      })
  }
  
@@ -175,7 +287,7 @@ index 5845dc0..2f0b9b1 100644
  }
  
  /// The store actions: gallium always stores what a pass drew.
-@@ -1921,6 +1990,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
+@@ -1921,6 +2005,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
      })
  }
  
@@ -255,10 +367,22 @@ index 8aca506..ba5e57d 100644
  pub unsafe extern "C" fn nmb_blit_buffer_to_texture_options(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64, _a4: u64, _a5: *mut c_void, _a6: *mut c_void, _a7: u64, _a8: u64, _a9: *mut c_void, _a10: u64) -> bool {
      missing("nmb_blit_buffer_to_texture_options");
 diff --git a/metal/src/render.rs b/metal/src/render.rs
-index ab736c4..e8616a6 100644
+index ab736c4..cda0f0d 100644
 --- a/metal/src/render.rs
 +++ b/metal/src/render.rs
-@@ -684,6 +684,10 @@ impl RenderCommandEncoder<'_> {
+@@ -230,7 +230,10 @@ impl Device {
+             }
+         }
+         if !pipeline.vertex_input.pulled.is_empty() {
+-            return Err("the vertex descriptor has attributes the shader would fetch itself (not handled yet)".into());
++            let list: Vec<String> = pipeline.vertex_input.pulled.iter()
++                .map(|a| format!("attr {} buf {} fmt {:?} off {} stride {:?} step {:?}", a.attribute, a.buffer_index, a.format, a.offset, a.stride, a.step_function))
++                .collect();
++            return Err(format!("the vertex descriptor has attributes the shader would fetch itself (not handled yet): {}", list.join("; ")).into());
+         }
+         let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
+         Ok(RenderPipelineState(Rc::new(RenderInner {
+@@ -684,6 +687,10 @@ impl RenderCommandEncoder<'_> {
      pub fn set_triangle_fill_lines(&mut self, lines: bool) {
          self.raster(2, lines as u32)
      }
@@ -270,7 +394,7 @@ index ab736c4..e8616a6 100644
      pub fn set_depth_clamp(&mut self, clamp: bool) {
          self.raster(3, clamp as u32)
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
-index 118a3cb..e603fd1 100644
+index 118a3cb..281379d 100644
 --- a/src/gallium/relish_gallium.c
 +++ b/src/gallium/relish_gallium.c
 @@ -52,6 +52,12 @@ struct rg_device {
@@ -296,7 +420,21 @@ index 118a3cb..e603fd1 100644
     dev->ctx->destroy(dev->ctx);
     dev->screen->destroy(dev->screen);
     driDestroyOptionInfo(&dev->driconf_info);
-@@ -1124,12 +1133,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+@@ -675,9 +684,11 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
+    templ.width0 = width;
+    templ.height0 = height;
+    templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
+-   templ.array_size = type == RG_TEX_2D_ARRAY ? MAX2(array_length, 1) : 1;
++   templ.array_size = type == RG_TEX_2D_ARRAY ? MAX2(array_length, 1) : type == RG_TEX_CUBE ? 6 : 1;
+    templ.last_level = mip_levels ? mip_levels - 1 : 0;
+-   templ.target = type == RG_TEX_3D ? PIPE_TEXTURE_3D : type == RG_TEX_2D_ARRAY ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
++   /* ios-sweet: a cube's six faces are layers 0..5, as tex_box's array slices */
++   templ.target = type == RG_TEX_3D ? PIPE_TEXTURE_3D : type == RG_TEX_2D_ARRAY ? PIPE_TEXTURE_2D_ARRAY
++                : type == RG_TEX_CUBE ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_2D;
+    templ.usage = PIPE_USAGE_DEFAULT;
+    if (samples > 1) {
+       templ.nr_samples = samples;
+@@ -1124,12 +1135,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
  #define RG_WINDING_FLIP 0
  #endif
  
@@ -313,7 +451,7 @@ index 118a3cb..e603fd1 100644
        struct pipe_rasterizer_state rs = {0};
        /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
         * .5, the first vertex provoking */
-@@ -1150,9 +1158,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+@@ -1150,9 +1160,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
        rs.point_quad_rasterization = 1;
        rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
        rs.multisample = ms;
@@ -381,7 +519,7 @@ index 118a3cb..e603fd1 100644
  }
  
  void
-@@ -1244,6 +1308,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+@@ -1244,6 +1310,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
     rg_set_blend_color(dev, zero);
     rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
     rg_set_scissor(dev, 0, 0, fb.width, fb.height);
@@ -389,10 +527,40 @@ index 118a3cb..e603fd1 100644
     rg_set_raster(dev, 0, 0, 0, 0);
     rg_bind_dsa(dev, NULL);
     /* each color attachment its own clear color: one clear per attachment */
+@@ -1297,6 +1364,20 @@ static enum pipe_format
+ vk_vertex_format(uint32_t f)
+ {
+    switch (f) {
++   /* ios-sweet: the scaled formats (integers read as float), as metal2vulkan picks them for an integer
++    * vertex format a shader declares float */
++   case 11: return PIPE_FORMAT_R8_USCALED;
++   case 12: return PIPE_FORMAT_R8_SSCALED;
++   case 18: return PIPE_FORMAT_R8G8_USCALED;
++   case 19: return PIPE_FORMAT_R8G8_SSCALED;
++   case 39: return PIPE_FORMAT_R8G8B8A8_USCALED;
++   case 40: return PIPE_FORMAT_R8G8B8A8_SSCALED;
++   case 72: return PIPE_FORMAT_R16_USCALED;
++   case 73: return PIPE_FORMAT_R16_SSCALED;
++   case 79: return PIPE_FORMAT_R16G16_USCALED;
++   case 80: return PIPE_FORMAT_R16G16_SSCALED;
++   case 93: return PIPE_FORMAT_R16G16B16A16_USCALED;
++   case 94: return PIPE_FORMAT_R16G16B16A16_SSCALED;
+    case 9: return PIPE_FORMAT_R8_UNORM;
+    case 10: return PIPE_FORMAT_R8_SNORM;
+    case 13: return PIPE_FORMAT_R8_UINT;
 diff --git a/src/gallium/relish_gallium.h b/src/gallium/relish_gallium.h
-index 7649573..8823c7f 100644
+index 7649573..a52dc61 100644
 --- a/src/gallium/relish_gallium.h
 +++ b/src/gallium/relish_gallium.h
+@@ -19,7 +19,7 @@ typedef struct rg_fence rg_fence;
+ typedef struct rg_texture rg_texture;
+ 
+ /* Texture types (MTLTextureType subset) */
+-enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2, RG_TEX_2D_MS = 3 };
++enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2, RG_TEX_2D_MS = 3, RG_TEX_CUBE = 4 };
+ /* Usage bits (MTLTextureUsage) */
+ enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARGET = 4 };
+ 
 @@ -172,6 +172,8 @@ void rg_set_blend_color(rg_device *dev, const float rgba[4]);
  /* the encoder's rasterizer state: MTLCullMode (0 none, 1 front, 2 back), MTLWinding (0 clockwise, 1 ccw),
   * MTLTriangleFillMode (0 fill, 1 lines), MTLDepthClipMode (0 clip, 1 clamp) */

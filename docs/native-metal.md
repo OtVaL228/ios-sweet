@@ -25,8 +25,8 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
    bundle are arm64, so no PAC trampolines). `relish-mtlnative`: our frontend linked to it, 6/6.
 4. Per-process switch in SweetMetal2: a list file like mtl2-clients (e.g. /var/local/relish-metal-clients) chooses
    librelish_nmb or the metal2vulkan bridge; backboardd stays on the bridge until the end.
-5. A game on it (Minecraft, today black on the bridge: 0 draws a frame, no pipelines made), then fill the stubbed nmb_*
-   the games need, then measure against the bridge (frame rate, CPU per command buffer).
+5. A game on it: Minecraft runs on relish-metal since 2026-12-13 (log below); next measure against the bridge (frame
+   rate, CPU per command buffer) and fill the stubbed nmb_* other games need.
 
 ## Log
 
@@ -88,6 +88,19 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   still 30/30, relish-mtltest PASS on relish-metal.
   Minecraft on relish-metal: drawables shown 2996, dropped 3 in a minute (was every one dropped). Left: "texture type
   5 is not supported yet" (cube textures), whose blits then fail ("missing or foreign blit texture").
+
+- 2026-12-13, later: Minecraft on relish-metal (/var/local/relish-metal-clients = minecraftpe, render scale 2).
+  (1) Pipeline reflection: relish-metal's Library::reflection_text + nmb_library_reflection_text, the bridge's text
+  format, so the frontend's MTLRenderPipelineReflection works on both (bgfx remade its pipelines forever without it).
+  (2) "the vertex descriptor has attributes the shader would fetch itself": the refusal now lists them: UShort2 read as
+  float (R16G16_USCALED) and Char4Normalized. The Vulkan 1.2 floor profile relish-metal describes its device with gives
+  R16G16_UINT no VERTEX_BUFFER and has no scaled formats: add_a6xx_formats adds VERTEX_BUFFER to every vertex format
+  relish_gallium.c maps, which now maps the scaled ones too. Char4Normalized was pulled on every device: metal2vulkan's
+  "a signed integer feeds a uint variable" rule caught signed normalized formats as well; bridge patch 0106 narrows it
+  to unnormalized ones (the bridge picks it up at its next build). (3) Cube textures (MTLTextureTypeCube, gallium
+  PIPE_TEXTURE_CUBE, faces as layers). All in relish-sweet.patch. Phone: no refusal left; in a world 1665-1948
+  command buffers a window, 17-19 ms mean commit to complete (sysmem, FD_MESA_DEBUG), GPU 60 % busy, no hang;
+  user: picture right, smoother than on the bridge.
 
 ## Licences
 
