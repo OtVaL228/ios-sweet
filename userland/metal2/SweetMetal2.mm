@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -149,6 +150,62 @@ static bool listed(void)
 @interface _MTLDevice : NSObject
 @end
 
+/*
+ * 2026-12-13: render scale. Minecraft (GPU-bound, 100 % busy at 2436x1125) draws as many pixels as its layer's drawable
+ * has; with /var/local/mtl2-scale-<proc> = S (e.g. 2) this process sees UIScreen scale/nativeScale no larger than S, so
+ * UIKit gives its views and layers contentsScale S and the game sizes its drawables from that; Core Animation scales
+ * the layer up to the screen. The first drawable sizes are logged either way (how the game picks them).
+ */
+#include <CoreGraphics/CoreGraphics.h>
+static double sm2_scale;
+static IMP sm2_old_scale, sm2_old_native, sm2_old_drawable;
+static CGFloat sm2_scale_hook(id self, SEL sel)
+{
+	CGFloat v = ((CGFloat(*)(id, SEL))sm2_old_scale)(self, sel);
+	return sm2_scale > 0 && v > sm2_scale ? (CGFloat)sm2_scale : v;
+}
+static CGFloat sm2_native_hook(id self, SEL sel)
+{
+	CGFloat v = ((CGFloat(*)(id, SEL))sm2_old_native)(self, sel);
+	return sm2_scale > 0 && v > sm2_scale ? (CGFloat)sm2_scale : v;
+}
+static void sm2_drawable_hook(id self, SEL sel, CGSize size)
+{
+	static int said;
+	if (said < 8) {
+		said++;
+		CGRect b = ((CGRect(*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+		CGFloat cs = ((CGFloat(*)(id, SEL))objc_msgSend)(self, sel_registerName("contentsScale"));
+		sm2_log("CAMetalLayer %p setDrawableSize %.0fx%.0f (bounds %.0fx%.0f, contentsScale %.2f)", self, size.width,
+		    size.height, b.size.width, b.size.height, cs);
+	}
+	((void (*)(id, SEL, CGSize))sm2_old_drawable)(self, sel, size);
+}
+static void sm2_render_scale(void)
+{
+	char path[160];
+	snprintf(path, sizeof(path), "/var/local/mtl2-scale-%s", getprogname());
+	if (FILE *f = fopen(path, "r")) {
+		if (fscanf(f, "%lf", &sm2_scale) != 1)
+			sm2_scale = 0;
+		fclose(f);
+	}
+	Class layer = objc_getClass("CAMetalLayer");
+	Method m = layer ? class_getInstanceMethod(layer, sel_registerName("setDrawableSize:")) : NULL;
+	if (m)
+		sm2_old_drawable = method_setImplementation(m, (IMP)sm2_drawable_hook);
+	if (sm2_scale <= 0)
+		return;
+	Class screen = objc_getClass("UIScreen");
+	Method ms = screen ? class_getInstanceMethod(screen, sel_registerName("scale")) : NULL;
+	Method mn = screen ? class_getInstanceMethod(screen, sel_registerName("nativeScale")) : NULL;
+	if (ms)
+		sm2_old_scale = method_setImplementation(ms, (IMP)sm2_scale_hook);
+	if (mn)
+		sm2_old_native = method_setImplementation(mn, (IMP)sm2_native_hook);
+	sm2_log("render scale: UIScreen scale/nativeScale capped at %.2f (%s)", sm2_scale, path);
+}
+
 @interface SweetMTL2Device : _MTLDevice
 - (id)initWithAcceleratorPort:(mach_port_t)port;
 @end
@@ -181,6 +238,7 @@ static bool listed(void)
 				mkdir(cache, 0700);
 			}
 		}
+		sm2_render_scale();
 		/* plain rows everywhere: no Apple framebuffer compression, no 10-bit deep framebuffer */
 		setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
 		CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);

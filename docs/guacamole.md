@@ -791,6 +791,12 @@ Result on the bridge: 12 pipelines, 118877 draws in the first window, drawables 
   Minecraft's 3D passes rendered without GMEM: GPU 100 % at level 5, 122 ms mean commit to complete. Now
   /var/local/mtl2-tu-debug-<proc> wins when it exists (empty = Turnip's default autotune);
   /var/local/mtl2-tu-debug-minecraftpe is empty: 26-32 ms mean, 88 ms max, user: "стало плавнее".
+- Render scale: /var/local/mtl2-scale-<proc> = S caps UIScreen scale/nativeScale at S in that process (SweetMetal2
+  hooks them when the device opens, before the game sizes its layer); UIKit gives the layers contentsScale S, the game
+  sizes its drawables from it and Core Animation scales the layer up. Every CAMetalLayer setDrawableSize is logged
+  (first 8). Minecraft: 812x375 points, 2436x1125 at 3x -> 1624x750 at 2 (44 % of the pixels). In a world: 10-11 ms
+  mean commit to complete (50 ms max), GPU 56-92 % busy; user: "стало намного плавнее". On the phone:
+  /var/local/mtl2-scale-minecraftpe = 2 (delete it for full resolution; a game restart is enough).
 
 ## Files app
 
