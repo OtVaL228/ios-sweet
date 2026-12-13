@@ -202,10 +202,19 @@ static bool listed(void)
 			}
 			fclose(ef);
 		}
-		/* debugging: Turnip options for this process from /var/local/mtl2-tu-debug (TU_DEBUG), its log to /var/local/turnip-<proc>.log */
+		/*
+		 * debugging: Turnip options for this process from /var/local/mtl2-tu-debug (TU_DEBUG), its log to
+		 * /var/local/turnip-<proc>.log. 2026-12-13: /var/local/mtl2-tu-debug-<proc> wins when it exists (empty: no
+		 * TU_DEBUG): the global sysmem, chosen for backboardd, kept Minecraft's 3D passes out of GMEM.
+		 */
 		{
-			char opts[128] = { 0 };
-			FILE *f = fopen("/var/local/mtl2-tu-debug", "r");
+			char opts[128] = { 0 }, own[160];
+			snprintf(own, sizeof(own), "/var/local/mtl2-tu-debug-%s", getprogname());
+			FILE *f = fopen(own, "r");
+			if (f)
+				sm2_log("Turnip options from %s", own);
+			else
+				f = fopen("/var/local/mtl2-tu-debug", "r");
 			if (f) {
 				if (fgets(opts, sizeof(opts), f))
 					opts[strcspn(opts, "\r\n")] = 0;

@@ -1,0 +1,412 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1336,19 +1336,13 @@
+ 	return sync && stuck;
+ }
+ 
+-static bool
+-gpu_stage7(void)
++/*
++ * 0185: hw_init's register writes (Linux v6.6 a6xx_hw_init), shared by stage 7 and the hang recovery, which
++ * programs them again after RBBM_SW_RESET_CMD (as Project Relish's 0238, MIT, after msm's a6xx_recover).
++ */
++static void
++gpu_hw_regs(vm_offset_t gpu, vm_offset_t gmu)
+ {
+-	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
+-	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
+-	if (!gpu || !gmu) {
+-		return false;
+-	}
+-	printf("SWEET GPU: stage 7: GPU SMMU context + memory + hw_init registers (CP stays halted)\n");
+-	if (!gpu_mem_setup() || !gpu_smmu_gpu_context()) {
+-		return false;
+-	}
+-	gpu_checkpoint("about to program the GPU registers");
+ 	gwr(gpu, 0x3c45, 0);                              /* GBIF_HALT */
+ 	gwr(gpu, 0x0016, 0);                              /* RBBM_GBIF_HALT */
+ 	gwr(gpu, 0xf803, 0);                              /* RBBM_SECVID_TSB_CNTL */
+@@ -1402,6 +1396,22 @@
+ 	gwr64(gpu, 0x0800, GVA_RB);                       /* CP_RB_BASE */
+ 	gwr(gpu, 0x0802, 0x0800020cu);                    /* CP_RB_CNTL: BUFSZ 12, BLKSZ 2, NO_UPDATE */
+ 	gwr64(gpu, 0x0804, GVA_SHADOW);                   /* CP_RB_RPTR_ADDR */
++}
++
++static bool
++gpu_stage7(void)
++{
++	vm_offset_t gpu = gpu_io_map(GPU_PA, GPU_SIZE);
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
++	if (!gpu || !gmu) {
++		return false;
++	}
++	printf("SWEET GPU: stage 7: GPU SMMU context + memory + hw_init registers (CP stays halted)\n");
++	if (!gpu_mem_setup() || !gpu_smmu_gpu_context()) {
++		return false;
++	}
++	gpu_checkpoint("about to program the GPU registers");
++	gpu_hw_regs(gpu, gmu);
+ 
+ 	printf("SWEET GPU: readback RB_BASE %#x:%#x RB_CNTL %#x SQE_BASE %#x:%#x RPTR_ADDR %#x:%#x\n",
+ 	    grd(gpu, 0x801), grd(gpu, 0x800), grd(gpu, 0x802), grd(gpu, 0x831), grd(gpu, 0x830),
+@@ -1579,10 +1589,11 @@
+ 	return (zap_mem_pa & 0xfffffu) == 0;
+ }
+ 
++/* 0185: any SCM service (scm_call: PIL, service 2; the recovery's zap resume: boot, service 1) */
+ static uint64_t
+-scm_call(uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *res)
++scm_call_svc(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *res)
+ {
+-	register uint64_t x0 __asm__("x0") = 0x42000000u | (2u << 8) | cmd;
++	register uint64_t x0 __asm__("x0") = 0x42000000u | (svc << 8) | cmd;
+ 	register uint64_t x1 __asm__("x1") = arginfo;
+ 	register uint64_t x2 __asm__("x2") = a2;
+ 	register uint64_t x3 __asm__("x3") = a3;
+@@ -1604,6 +1615,12 @@
+ 	return x0;
+ }
+ 
++static uint64_t
++scm_call(uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *res)
++{
++	return scm_call_svc(2u, cmd, arginfo, a2, a3, a4, res);
++}
++
+ static const void *
+ gpu_adt_blob(const char *name, unsigned *size)
+ {
+@@ -2195,6 +2212,29 @@
+ 		flush_dcache64((addr64_t)start, (unsigned)size, FALSE);
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/*
++ * 0185: who queued each recent job (fence, pid, first IB and its size, IB count), for the hang report
++ * (after Project Relish's 0176, MIT).
++ */
++extern int proc_selfpid(void);
++extern void proc_name(int pid, char *buf, int size);
++#define SWEET_GPU_HIST  128
++static struct {
++	uint32_t fence, pid, n, dwords;
++	uint64_t iova;
++} sweet_gpu_hist[SWEET_GPU_HIST];
++
++static void
++sweet_gpu_hist_note(uint32_t fence, const uint64_t *iova, const uint32_t *dwords, unsigned n)
++{
++	unsigned i = fence % SWEET_GPU_HIST;
++	sweet_gpu_hist[i].fence = fence;
++	sweet_gpu_hist[i].pid = (uint32_t)proc_selfpid();
++	sweet_gpu_hist[i].n = n;
++	sweet_gpu_hist[i].dwords = n ? dwords[0] : 0;
++	sweet_gpu_hist[i].iova = n ? iova[0] : 0;
+ }
+ 
+ static uint32_t
+@@ -2236,6 +2276,7 @@
+ 		be_seqno = 1;
+ 	}
+ 	uint32_t fence = be_seqno;
++	sweet_gpu_hist_note(fence, addresses, words, count);
+ 	be_emit(pkt7(70, 4));
+ 	be_emit(0x4u | 0x80000000u);                   /* CACHE_FLUSH_TS | IRQ */
+ 	be_emit((uint32_t)GVA_FENCEMEM);
+@@ -2518,6 +2559,7 @@
+ 		be_seqno = 1;
+ 	}
+ 	uint32_t fence = be_seqno;
++	sweet_gpu_hist_note(fence, iova, dwords, n);
+ 	be_emit(pkt7(70, 4));
+ 	be_emit(0x4u | 0x80000000u);                   /* CACHE_FLUSH_TS | IRQ */
+ 	be_emit((uint32_t)GVA_FENCEMEM);
+@@ -2588,7 +2630,278 @@
+ 	gpu_irq_live = sweet_gic_enable_spi(SWEET_GPU_INTID) == 0;
+ 	printf("SWEET GPU: fence interrupt %s (RBBM_INT_0_MASK %#x -> %#x)\n", gpu_irq_live ? "on" : "NOT on", mask,
+ 	    grd((vm_offset_t)be_gpu, 0x0038));
++}
++
++/*
++ * 0185: GPU hang report and recovery. Minecraft's world creation (2026-12-13) left a job on the GPU that never ended:
++ * the done fence stood still, GPU 100 % busy, every later fence waited behind it and the UI froze with it until a
++ * reboot (killing the game did not help). Now a fence waiter (thread context) that sees the done fence stand still
++ * with later jobs queued reports it at 2 s (CP position, IB1/IB2, status, SMMU fault, the jobs around it and who
++ * queued them) and at sweetgpurecoverms (default 3000, 0 = off; 500 when an SMMU fault is latched in CB1, which
++ * never clears by itself) resets the GPU core and restarts the CP, as msm's a6xx_recover does short of the power
++ * collapse: SQE halted, GBIF's pending transactions cleared, RBBM_SW_RESET_CMD held >= 100 us, hw_init's registers
++ * again, SQE image checked against /sweet-gpu sqe-firmware, SQE start + CP_ME_INIT + CP_WHERE_AM_I, zap resume
++ * (SCM BOOT_SET_REMOTE_STATE(0, 0)) and CP_SET_SECURE_MODE(0). A second try leaves secure mode by register
++ * (RBBM_SECVID_TRUST_CNTL 0). The stuck job and those behind it count as done (the fence page gets the last
++ * queued fence); their waiters return. If the restart fails, the backend refuses new work. GMU, SMMU context,
++ * page tables and GPU memory are not touched. After Project Relish's 0176/0238 (MIT), our own code.
++ */
++static uint32_t sweet_gpu_recover_ms = 0xffffffffu;   /* not read yet */
++static uint32_t sweet_gpu_recoveries;
++static uint32_t sweet_gpu_hang_seen_done, sweet_gpu_hang_reported, sweet_gpu_hang_reports;
++static uint64_t sweet_gpu_hang_since;
++
++static bool
++be_wait_reg(vm_offset_t g, uint32_t reg, uint32_t mask, unsigned us)
++{
++	for (unsigned t = 0; t < us; t += 10) {
++		if ((grd(g, reg) & mask) == mask) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++static bool
++be_shadow_wait(unsigned w, unsigned ms_max)
++{
++	for (unsigned ms = 0; ms < ms_max; ++ms) {
++		flush_dcache64((addr64_t)(gpumem + GPUMEM_SHADOW), 0x1000u, FALSE);
++		if (*(volatile uint32_t *)(gpumem + GPUMEM_SHADOW) == w) {
++			return true;
++		}
++		delay(1000);
++	}
++	return false;
++}
++
++/* the SQE image in gpumem against /sweet-gpu sqe-firmware (stage 7 loaded it from there); words restored */
++static unsigned
++sweet_gpu_sqe_restore(void)
++{
++	DTEntry node;
++	const void *prop;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/sweet-gpu", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "sqe-firmware", &prop, &size) != kSuccess || size < 8 || size - 4u > 0x10000u) {
++		return 0;
++	}
++	const uint32_t *src = (const uint32_t *)prop + 1;
++	uint32_t *img = (uint32_t *)(gpumem + GPUMEM_SQE);
++	unsigned bad = 0;
++	for (unsigned i = 0; i < (size - 4u) / 4u; ++i) {
++		bad += img[i] != src[i];
++	}
++	if (bad) {
++		memcpy(img, src, size - 4u);
++		flush_dcache64((addr64_t)(gpumem + GPUMEM_SQE), size - 4u, FALSE);
++	}
++	return bad;
++}
++
++static void
++sweet_gpu_sw_reset(vm_offset_t g)
++{
++	gwr(g, 0x0043, 1);                                /* RBBM_SW_RESET_CMD (msm a6xx_gpu_sw_reset) */
++	(void)grd(g, 0x0043);
++	delay(200);
++	gwr(g, 0x0043, 0);
++	(void)grd(g, 0x0043);
++	delay(100);
++}
++
++/* gpu_be_lock held */
++static bool
++sweet_gpu_recover_locked(uint32_t done, uint32_t last)
++{
++	vm_offset_t g = (vm_offset_t)be_gpu;
++	vm_offset_t gmu = gpu_io_map(GMU_PA, GMU_SIZE);
++	if (g == 0 || gmu == 0) {
++		return false;
++	}
++	uint32_t n = ++sweet_gpu_recoveries;
++	printf("SWEET GPU: RECOVER #%u: job %u stuck, queued up to %u: halting the CP, resetting the GPU core\n",
++	    n, done + 1, last);
++	gwr(g, 0x808, 3);                                 /* CP_SQE_CNTL: halt (msm a6xx_recover) */
++	/* msm a6xx_bus_clear_pending_transactions(gx_off = true) */
++	gwr(g, 0x0016, 1);                                /* RBBM_GBIF_HALT */
++	bool h0 = be_wait_reg(g, 0x0017, 1u, 10000);      /* RBBM_GBIF_HALT_ACK */
++	gwr(g, 0x3c45, 1u);                               /* GBIF_HALT: client requests */
++	bool h1 = be_wait_reg(g, 0x3c46, 1u, 10000);      /* GBIF_HALT_ACK */
++	gwr(g, 0x3c45, 2u);                               /* GBIF_HALT: AXI arbiter */
++	bool h2 = be_wait_reg(g, 0x3c46, 2u, 10000);
++	gwr(g, 0x3c45, 0);
++	sweet_gpu_sw_reset(g);
++	printf("SWEET GPU: RECOVER #%u: GBIF halt acks %d %d %d; after reset RBBM_STATUS %#x rptr %#x\n",
++	    n, h0, h1, h2, grd(g, 0x210), grd(g, 0x806));
++	if (be_smmu) {
++		uint32_t fsr = rd(be_smmu, SMMU_CB1 + 0x058);
++		printf("SWEET GPU: RECOVER #%u: smmu CB1 FSR %#x FSYNR0 %#x FAR %#llx -> cleared, TLB flushed\n", n, fsr,
++		    rd(be_smmu, SMMU_CB1 + 0x068), (unsigned long long)rd64(be_smmu, SMMU_CB1 + 0x060));
++		wr(be_smmu, SMMU_CB1 + 0x058, fsr);
++		wr(be_smmu, SMMU_CB1 + 0x618, 0);             /* TLBIALL */
++		wr(be_smmu, SMMU_CB1 + 0x7f0, 0);             /* TLBSYNC */
++		wait_bits(be_smmu, SMMU_CB1 + 0x7f4, 1u, false, 1000);
++	}
++	unsigned sqe_bad = sweet_gpu_sqe_restore();
++	printf("SWEET GPU: RECOVER #%u: SQE image %s (%u words differed); CP_INT %#x HW_FAULT %#x\n", n,
++	    sqe_bad ? "RESTORED" : "intact", sqe_bad, grd(g, 0x823), grd(g, 0x821));
++	uint32_t *rb = (uint32_t *)(gpumem + GPUMEM_RB);
++	unsigned w = 0;
++	bool ok = false;
++	for (unsigned attempt = 0; attempt < 2 && !ok; ++attempt) {
++		if (attempt == 1) {
++			gwr(g, 0x808, 3);
++			sweet_gpu_sw_reset(g);
++			gwr(g, 0xf400, 0);                    /* RBBM_SECVID_TRUST_CNTL: out of secure mode */
++			printf("SWEET GPU: RECOVER #%u: retry with RBBM_SECVID_TRUST_CNTL 0\n", n);
++		}
++		gpu_hw_regs(g, gmu);
++		w = 0;                                    /* the ring from 0, as stage 8 */
++		rb[w++] = pkt7(72, 8);                    /* CP_ME_INIT */
++		rb[w++] = 0x0000002f;
++		rb[w++] = 0x00000003;
++		rb[w++] = 0x20000000;
++		rb[w++] = 0;
++		rb[w++] = 0;
++		rb[w++] = 0;
++		rb[w++] = 0;
++		rb[w++] = 0;
++		rb[w++] = pkt7(98, 2);                    /* CP_WHERE_AM_I -> shadow */
++		rb[w++] = (uint32_t)GVA_SHADOW;
++		rb[w++] = (uint32_t)(GVA_SHADOW >> 32);
++		*(volatile uint32_t *)(gpumem + GPUMEM_SHADOW) = 0xdeadbeefu;
++		flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
++		flush_dcache64((addr64_t)(gpumem + GPUMEM_SHADOW), 0x1000u, FALSE);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		gwr(g, 0x808, 1);                         /* CP_SQE_CNTL: start */
++		delay(1000);
++		gwr(g, 0x807, w);
++		ok = be_shadow_wait(w, 500);
++		printf("SWEET GPU: RECOVER #%u: try %u: CP_ME_INIT %s (shadow %#x want %#x, CP_INT %#x HW_FAULT %#x)\n",
++		    n, attempt + 1, ok ? "ran" : "FAILED", *(volatile uint32_t *)(gpumem + GPUMEM_SHADOW), w,
++		    grd(g, 0x823), grd(g, 0x821));
++	}
++	if (ok) {
++		uint64_t r = 0;
++		uint64_t st = scm_call_svc(1u, 0x0au, 2u, 0, 0, 0, &r);   /* BOOT_SET_REMOTE_STATE(ZAP_RESUME, 0) */
++		rb[w++] = pkt7(102, 1);                   /* CP_SET_SECURE_MODE */
++		rb[w++] = 0;
++		rb[w++] = pkt7(98, 2);                    /* CP_WHERE_AM_I */
++		rb[w++] = (uint32_t)GVA_SHADOW;
++		rb[w++] = (uint32_t)(GVA_SHADOW >> 32);
++		flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		gwr(g, 0x807, w);
++		ok = be_shadow_wait(w, 500);
++		printf("SWEET GPU: RECOVER #%u: zap resume %#llx/%#llx, CP_SET_SECURE_MODE(0) %s\n", n,
++		    (unsigned long long)st, (unsigned long long)r, ok ? "ran" : "FAILED");
++	}
++	be_wptr = w;
++	if (gpu_irq_live) {
++		gwr(g, 0x0038, grd(g, 0x0038) | GPU_INT_CACHE_FLUSH_TS);   /* RBBM_INT_0_MASK, reset with the core */
++	}
++	*be_fence = last;                                 /* the stuck job and the ones behind it count as done */
++	flush_dcache64((addr64_t)(gpumem + GPUMEM_FENCEMEM), 0x1000u, FALSE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	thread_wakeup((event_t)&gpu_fence_event);
++	if (!ok) {
++		be_ready = false;
++		printf("SWEET GPU: RECOVER #%u FAILED: GPU backend stopped (new GPU work refused until reboot)\n", n);
++		return false;
++	}
++	printf("SWEET GPU: RECOVER #%u done: GPU running again, jobs %u..%u dropped\n", n, done + 1, last);
++	return true;
++}
++
++static void
++sweet_gpu_hang_report(uint32_t done, uint32_t last, uint64_t ns)
++{
++	vm_offset_t g = (vm_offset_t)be_gpu;
++	printf("SWEET GPU: HANG: done %u, queued up to %u, stuck %llu ms\n", done, last, ns / 1000000ull);
++	printf("SWEET GPU: HANG: RBBM_STATUS %#x STATUS3 %#x CP rptr %#x wptr %#x HW_FAULT %#x INT %#x STATUS_1 %#x\n",
++	    grd(g, 0x210), grd(g, 0x213), grd(g, 0x806), be_wptr % RB_DWORDS, grd(g, 0x821), grd(g, 0x823),
++	    grd(g, 0x825));
++	printf("SWEET GPU: HANG: IB1 %#llx rem %#x  IB2 %#llx rem %#x\n",
++	    ((uint64_t)grd(g, 0x929) << 32) | grd(g, 0x928), grd(g, 0x92a),
++	    ((uint64_t)grd(g, 0x92c) << 32) | grd(g, 0x92b), grd(g, 0x92d));
++	redwood_gpu_report("hang");
++	for (uint32_t f = done > 3 ? done - 3 : 1; f <= done + 4 && f <= last; f++) {
++		unsigned i = f % SWEET_GPU_HIST;
++		char name[32] = "?";
++		if (sweet_gpu_hist[i].fence == f) {
++			if (sweet_gpu_hist[i].pid == 0) {
++				strlcpy(name, "kernel", sizeof(name));
++			} else {
++				proc_name((int)sweet_gpu_hist[i].pid, name, sizeof(name));
++			}
++		}
++		printf("SWEET GPU: HANG: %s job %u: pid %u %s, %u IB(s), first %#llx (%u dwords)\n",
++		    f == done + 1 ? ">>" : "  ", f, sweet_gpu_hist[i].pid, name, sweet_gpu_hist[i].n,
++		    (unsigned long long)sweet_gpu_hist[i].iova, sweet_gpu_hist[i].dwords);
++	}
++}
++
++static void
++sweet_gpu_hang_check(void)
++{
++	if (be_fence == NULL || be_gpu == 0 || !be_ready || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++		return;
++	}
++	uint32_t done = *be_fence, last = be_seqno;
++	uint64_t now = mach_absolute_time();
++	if (done != sweet_gpu_hang_seen_done || done == last) {
++		sweet_gpu_hang_seen_done = done;
++		sweet_gpu_hang_since = now;
++		return;
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(now - sweet_gpu_hang_since, &ns);
++	if (ns < 500000000ull) {
++		return;
++	}
++	if (sweet_gpu_recover_ms == 0xffffffffu) {
++		uint32_t rms = 3000;
++		(void)PE_parse_boot_argn("sweetgpurecoverms", &rms, sizeof(rms));
++		sweet_gpu_recover_ms = rms != 0 && rms < 500 ? 500 : rms;
++	}
++	uint64_t need_ms = sweet_gpu_recover_ms;
++	if (need_ms > 500 && be_smmu && (rd(be_smmu, SMMU_CB1 + 0x058) & 2u)) {
++		need_ms = 500;                            /* CB1 FSR.TF: a translation fault stays */
++	}
++	if (ns >= 2000000000ull && sweet_gpu_hang_reported != done + 1 && sweet_gpu_hang_reports < 16) {
++		sweet_gpu_hang_reported = done + 1;
++		sweet_gpu_hang_reports++;
++		sweet_gpu_hang_report(done, last, ns);
++	}
++	if (sweet_gpu_recover_ms != 0 && ns >= need_ms * 1000000ull) {
++		lck_mtx_lock(gpu_be_lock);
++		flush_dcache64((addr64_t)(gpumem + GPUMEM_FENCEMEM), 0x1000u, FALSE);
++		if (be_ready && *be_fence == done && be_seqno != done) {
++			if (sweet_gpu_hang_reported != done + 1) {
++				sweet_gpu_hang_reported = done + 1;
++				sweet_gpu_hang_report(done, be_seqno, ns);
++			}
++			(void)sweet_gpu_recover_locked(done, be_seqno);
++		}
++		lck_mtx_unlock(gpu_be_lock);
++		sweet_gpu_hang_seen_done = *be_fence;
++		sweet_gpu_hang_since = mach_absolute_time();
++	}
++}
++
++static int
++sysctl_sweetgpurecover SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char s[96];
++	snprintf(s, sizeof(s), "recoveries %u, after %u ms, backend %s", sweet_gpu_recoveries,
++	    sweet_gpu_recover_ms == 0xffffffffu ? 3000u : sweet_gpu_recover_ms, be_ready ? "running" : "stopped");
++	return SYSCTL_OUT(req, s, strlen(s) + 1);
+ }
++SYSCTL_PROC(_kern, OID_AUTO, sweetgpurecover, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sysctl_sweetgpurecover, "A", "SWEET GPU hang recovery (0185)");
+ 
+ /* 0 when the fence has passed; ETIMEDOUT after timeout_ns (0: just look) */
+ int
+@@ -2604,6 +2917,7 @@
+ 		if (timeout_ns == 0 || mach_absolute_time() >= deadline) {
+ 			return ETIMEDOUT;
+ 		}
++		sweet_gpu_hang_check();         /* 0185: a waiter in thread context may report and reset a hang */
+ 		if (gpu_irq_live && gpu_irq_count != 0 && get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+ 			if (!(grd((vm_offset_t)be_gpu, 0x0038) & GPU_INT_CACHE_FLUSH_TS)) {    /* a recovery reset it */
+ 				gwr((vm_offset_t)be_gpu, 0x0038, grd((vm_offset_t)be_gpu, 0x0038) | GPU_INT_CACHE_FLUSH_TS);

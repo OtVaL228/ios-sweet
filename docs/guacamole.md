@@ -776,6 +776,21 @@ Result on the bridge: 12 pipelines, 118877 draws in the first window, drawables 
   Minecraft's Rendering_Pool waiting on it: a GPU job that never ends, and the whole UI with it (SpringBoard watchdog
   samples). SIGABRT did not end the process (its own handler). Next: kernel GPU hang detection/recovery (Relish's
   xnu12377-gpu-recover2 is a reference) and which pipeline/pass hangs.
+- 0185 (kernel): GPU hang report and recovery. A fence waiter that sees the done fence stand still with later jobs
+  queued reports at 2 s (`SWEET GPU: HANG`: CP/IB1/IB2 position, status, SMMU, the jobs around it with pid and name)
+  and at `sweetgpurecoverms` (default 3000, 0 = off; 500 with an SMMU fault latched) resets the GPU core and
+  restarts the CP (msm a6xx_recover short of the power collapse; after Project Relish's 0176/0238, MIT): the stuck
+  job and those behind it count as done. `sysctl kern.sweetgpurecover` counts. Phone: Minecraft's world hung the GPU
+  6 times; every recovery ran on the first try (CP_ME_INIT, zap resume, CP_SET_SECURE_MODE(0)) and the game went on.
+  The hang: a draw of Minecraft's (IB1 in its buffer, shader blocks busy, no SMMU fault: FSR 0x400 is only its
+  format field).
+- Frontend: a command buffer completed > 1.5 s after commit logs the pipelines it bound ("SLOW command buffer",
+  pipelines tagged v<source hash>/f<source hash>) and saves their sources in the app's tmp/mtl2-hang/. First hang
+  seen this way: only v2d59c5d6/fc32c01a6 was not also in the buffers queued behind it.
+- Slow game: every Metal client had TU_DEBUG=sysmem (/var/local/mtl2-tu-debug, chosen for backboardd), so
+  Minecraft's 3D passes rendered without GMEM: GPU 100 % at level 5, 122 ms mean commit to complete. Now
+  /var/local/mtl2-tu-debug-<proc> wins when it exists (empty = Turnip's default autotune);
+  /var/local/mtl2-tu-debug-minecraftpe is empty: 26-32 ms mean, 88 ms max, user: "стало плавнее".
 
 ## Files app
 

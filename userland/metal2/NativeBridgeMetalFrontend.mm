@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -674,6 +675,39 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic) NmbQueue *handle;
 @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
 @end
+// 2026-12-13: which pipelines a GPU hang ran. Minecraft's world hung the GPU every ~5 s (the kernel's 0185 recovery
+// dropped the job each time). Source libraries get a tag (FNV-1a of their source), render pipelines "v<tag>/f<tag>",
+// a command buffer remembers the pipelines it bound; one that completes more than 1.5 s after its commit (the hung
+// one and those queued behind it) logs them, and the sources of those tags go to the app's tmp/mtl2-hang/<tag>.metal.
+static std::mutex gSourceLock;
+static std::unordered_map<std::string,std::string> gSources;   // tag -> source
+static NSString *sourceTag(NSString *source) {
+ const char *c=source.UTF8String;uint32_t h=2166136261u;
+ for(;c && *c;c++){h^=(uint8_t)*c;h*=16777619u;}
+ return [NSString stringWithFormat:@"%08x",h];
+}
+static NSString *functionTag(id function) {
+ if(!function)return @"-";
+ id lib=[function respondsToSelector:@selector(library)]?[function performSelector:@selector(library)]:nil;
+ NSString *t=lib?objc_getAssociatedObject(lib,"srcTag"):nil;
+ return t?t:@"bin";
+}
+static void dumpHangSource(NSString *tag) {
+ static NSMutableSet *done;static std::mutex lock;
+ std::lock_guard<std::mutex> g(lock);
+ if(!done)done=[NSMutableSet set];
+ if([done containsObject:tag])return;
+ [done addObject:tag];
+ std::string src;
+ {std::lock_guard<std::mutex> l(gSourceLock);auto it=gSources.find(tag.UTF8String);if(it==gSources.end())return;src=it->second;}
+ // the app's own tmp: a sandboxed game cannot create directories in /var/local
+ NSString *dir=[NSTemporaryDirectory() stringByAppendingPathComponent:@"mtl2-hang"];
+ mkdir(dir.fileSystemRepresentation,0755);
+ NSString *path=[dir stringByAppendingPathComponent:[tag stringByAppendingString:@".metal"]];
+ static std::atomic<uint32_t> told{0};
+ if(told++==0)NBLOG(@"native-metal: sources of hung pipelines go to %@",dir);
+ [[NSData dataWithBytes:src.data() length:src.size()] writeToFile:path atomically:YES];
+}
 @interface NBCommandBuffer : NBObject {
 @public
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
@@ -694,7 +728,9 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
 @property(nonatomic) BOOL schedulingDelivered;
+@property(atomic,strong) NSMutableOrderedSet *pipelinesUsed;   // tags of the pipelines bound (hang diagnosis)
 - (void)refuse:(NSString *)what;
+- (void)usedPipeline:(id)state;
 @end
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
@@ -765,6 +801,7 @@ static void waitForResource(id resource) {
 - (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+ [self.commandBuffer usedPipeline:state];
  [self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"];
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
@@ -797,6 +834,7 @@ static void waitForResource(id resource) {
 @implementation NBRenderEncoder
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+ [self.commandBuffer usedPipeline:state];
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
@@ -1225,7 +1263,22 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
  run();
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+- (void)usedPipeline:(id)state {
+ NSString *tag=objc_getAssociatedObject(state,"pipeTag");
+ if(!tag)return;
+ @synchronized(self){if(!_pipelinesUsed)_pipelinesUsed=[NSMutableOrderedSet orderedSet];[_pipelinesUsed addObject:tag];}
+}
 - (void)finish {
+ if(self.committedUs && !self.failedLocally && nowUs()-self.committedUs>1500000){
+  static std::atomic<uint32_t> slow{0};
+  NSArray *tags;@synchronized(self){tags=[_pipelinesUsed array];}
+  if(slow++<60){
+   NBLOG(@"native-metal: SLOW command buffer #%u: completed %.2f s after commit, pipelines %@",self.commitIndex,
+    (nowUs()-self.committedUs)/1e6,[tags componentsJoinedByString:@" "]);
+   for(NSString *t in tags)for(NSString *part in [t componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/vfc"]])
+    if(part.length==8)dumpHangSource(part);
+  }
+ }
  flushSurfaces(_surfaces);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
@@ -1817,6 +1870,11 @@ static id<MTLLibrary> bridgeCompiledLibrary(id device,id<MTLLibrary> nativeLibra
  }
  const uint64_t began=nowUs();
  id<MTLLibrary> library=bridgeCompiledLibrary(self,nativeLibrary,error);gTimeLibrary.add(began);
+ if(library){
+  NSString *tag=sourceTag(source);
+  objc_setAssociatedObject(library,"srcTag",tag,OBJC_ASSOCIATION_RETAIN);
+  std::lock_guard<std::mutex> l(gSourceLock);gSources[tag.UTF8String]=source.UTF8String;
+ }
  static std::atomic<uint32_t> made{0};
  if(made++<3)NBLOG(@"native-metal: source library %s (%lu bytes of source)",library?"made":"refused",(unsigned long)source.length);
  return library;
@@ -1857,7 +1915,7 @@ static id<MTLLibrary> bridgeCompiledLibrary(id device,id<MTLLibrary> nativeLibra
  const uint64_t pipelineBegan=nowUs();
  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);gTimePipeline.add(pipelineBegan);
  if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;objc_setAssociatedObject(state,"pipeTag",[@"c" stringByAppendingString:functionTag(function)],OBJC_ASSOCIATION_RETAIN);return (id<MTLComputePipelineState>)state;
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
@@ -1870,6 +1928,7 @@ static id<MTLLibrary> bridgeCompiledLibrary(id device,id<MTLLibrary> nativeLibra
  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);gTimePipeline.add(pipelineBegan);
  if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+ objc_setAssociatedObject(state,"pipeTag",[@"c" stringByAppendingString:functionTag(d.computeFunction)],OBJC_ASSOCIATION_RETAIN);
  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
@@ -1946,7 +2005,9 @@ static dispatch_queue_t compileQueue(void) {
  journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
  if(!handle){NBLOG(@"native-metal: render pipeline refused (vertex %@, fragment %@): %@",d.vertexFunction.name,d.fragmentFunction.name,lastError());
   return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);}
- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
+ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
+ objc_setAssociatedObject(state,"pipeTag",[NSString stringWithFormat:@"v%@/f%@",functionTag(d.vertexFunction),functionTag(d.fragmentFunction)],OBJC_ASSOCIATION_RETAIN);
+ return (id<MTLRenderPipelineState>)state;
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
