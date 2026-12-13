@@ -40,6 +40,46 @@ main(int argc, char **argv)
 	mach_msg_type_number_t nth;
 	if (task_threads(task, &th, &nth) != KERN_SUCCESS)
 		return 1;
+	/* TSAMPLE_ALL=1 (2026-12-13, a hung Minecraft): one stack of every thread, "A <index> <name> <depth> <pc>..." */
+	if (getenv("TSAMPLE_ALL")) {
+		const uint64_t mask = 0x0000000fffffffffull;
+		for (unsigned i = 0; i < nth; i++) {
+			thread_extended_info_data_t xi;
+			mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
+			char name[64] = "-";
+			if (thread_info(th[i], THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS && xi.pth_name[0])
+				snprintf(name, sizeof(name), "%s", xi.pth_name);
+			for (char *q = name; *q; q++)
+				if (*q == ' ')
+					*q = '_';
+			if (thread_suspend(th[i]) != KERN_SUCCESS)
+				continue;
+			arm_thread_state64_t st;
+			mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+			uint64_t pcs[64];
+			int d = 0;
+			if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+				pcs[d++] = __darwin_arm_thread_state64_get_pc(st) & mask;
+				pcs[d++] = __darwin_arm_thread_state64_get_lr(st) & mask;
+				uint64_t fp = __darwin_arm_thread_state64_get_fp(st) & mask;
+				while (fp && d < 64) {
+					uint64_t next = rd64(task, fp) & mask, lr = rd64(task, fp + 8) & mask;
+					if (!lr)
+						break;
+					pcs[d++] = lr;
+					if (next <= fp)
+						break;
+					fp = next;
+				}
+			}
+			thread_resume(th[i]);
+			printf("A %u %s %d", i, name, d);
+			for (int k = 0; k < d; k++)
+				printf(" %llx", pcs[k]);
+			printf("\n");
+		}
+		samples = 0;
+	}
 	int best = -1, bestcpu = -1;
 	for (unsigned i = 0; i < nth; i++) {
 		thread_basic_info_data_t bi;

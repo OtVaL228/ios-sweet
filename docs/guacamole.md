@@ -770,6 +770,12 @@ MTLPipelineOptionBufferTypeInfo): bgfx reads its uniforms from the pipeline refl
 exports a function's reflection as text (nmb_library_reflection_text over metal2vulkan's FunctionReflection) and the
 frontend builds MTLRenderPipelineReflection (vertex/fragment arguments and bindings, buffer struct members, arrays).
 Result on the bridge: 12 pipelines, 118877 draws in the first window, drawables 59-64/64 lit with changing colours.
+- User: the menu shows; creating a world hangs. Telemetry froze with 3 command buffers never completed; GPU "level 5
+  busy 100%" from then on; nothing in the kernel log (no hang detection here). `TSAMPLE_ALL=1 tsample PID 1` (new mode:
+  one stack of every thread with its name) showed metal2vulkan-queue-wait-0 in Turnip's IOKit fence wait and
+  Minecraft's Rendering_Pool waiting on it: a GPU job that never ends, and the whole UI with it (SpringBoard watchdog
+  samples). SIGABRT did not end the process (its own handler). Next: kernel GPU hang detection/recovery (Relish's
+  xnu12377-gpu-recover2 is a reference) and which pipeline/pass hangs.
 
 ## Files app
 
