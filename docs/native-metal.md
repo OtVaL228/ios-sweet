@@ -178,6 +178,12 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   User: dark style, colors, labels and POIs as on the bridge. Left: the water's edge glow comes out dark; fbtest
   FB_ID=1 FB_SRGB=1 shows a framebuffer fetch of an sRGB target reading 0 on relish-metal (137 0 188 on the bridge),
   with or without the fetch view made linear.
+- Fixed: metal2vulkan decodes a fetched sRGB color through a Private array with a constant initializer (Metal's
+  twelve-bit decode table); relish's compile_nir initialized only function_temp variables, so the table read zeros
+  and the color came out black. nir_lower_variable_initializers now also runs for shader_temp after the entry point
+  is the only function. fbtest FB_SRGB (with and without FB_ID): the bridge's bytes exactly (137 0 188, 136 255 188);
+  every other test PASS. Apple Maps on relish-metal now looks as on the bridge (user: water edges right, screenshot:
+  dark style, water, parks, labels, POIs). Any shader with such a constant table had read zeros on relish-metal.
 
 ## Licences
 

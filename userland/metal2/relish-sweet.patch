@@ -788,7 +788,7 @@ index ab736c4..43241b7 100644
                  let c = sampler(*smp)?.cso(*key)?;
                  unsafe {
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
-index 118a3cb..d1fe60d 100644
+index 118a3cb..0956f38 100644
 --- a/src/gallium/relish_gallium.c
 +++ b/src/gallium/relish_gallium.c
 @@ -41,6 +41,9 @@ static const driOptionDescription relish_driconf[] = {
@@ -907,7 +907,18 @@ index 118a3cb..d1fe60d 100644
  /* vulkan_resource_index(set, binding, array) -> (gallium index + array, 0); reindex adds; load_vulkan_descriptor passes
   * the index through: what nir_lower_explicit_io's 32bit_index_offset format then reads as (block, offset) */
  static bool
-@@ -432,6 +513,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -426,12 +507,19 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+    NIR_PASS(_, nir, nir_lower_returns);
+    NIR_PASS(_, nir, nir_inline_functions);
+    nir_remove_non_entrypoints(nir);
++   /* ios-sweet (2026-12-16): Private (shader_temp) arrays with constant initializers, as metal2vulkan's sRGB decode
++    * table (Metal's unpack_unorm4x8_srgb, read by a framebuffer fetch of an sRGB attachment): only function_temp
++    * ones were initialized, so the table read zeros and the fetch came out black (fbtest FB_ID FB_SRGB; Apple Maps'
++    * water edges) */
++   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_shader_temp);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_deref);
+    NIR_PASS(_, nir, nir_split_var_copies);
     NIR_PASS(_, nir, nir_lower_var_copies);
     NIR_PASS(_, nir, nir_lower_vars_to_ssa);
     NIR_PASS(_, nir, nir_lower_memcpy);
@@ -916,7 +927,7 @@ index 118a3cb..d1fe60d 100644
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
     if (ld.failed) {
-@@ -465,6 +548,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -465,6 +553,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
        case RG_BIND_IMAGE:
           img = MAX2(img, bindings[i].index + 1);
           break;
@@ -925,7 +936,7 @@ index 118a3cb..d1fe60d 100644
        default:
           tex = MAX2(tex, bindings[i].index + 1);
           break;
-@@ -631,6 +716,38 @@ static enum pipe_format
+@@ -631,6 +721,38 @@ static enum pipe_format
  mtl_format(uint32_t f)
  {
     switch (f) {
@@ -964,7 +975,7 @@ index 118a3cb..d1fe60d 100644
     case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
     case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
     case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
-@@ -675,9 +792,11 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
+@@ -675,9 +797,11 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
     templ.width0 = width;
     templ.height0 = height;
     templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
@@ -978,7 +989,7 @@ index 118a3cb..d1fe60d 100644
     templ.usage = PIPE_USAGE_DEFAULT;
     if (samples > 1) {
        templ.nr_samples = samples;
-@@ -750,6 +869,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
+@@ -750,6 +874,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
        return;
     for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
        pipe_sampler_view_release_ptr(&tex->views[i]);
@@ -987,7 +998,7 @@ index 118a3cb..d1fe60d 100644
     pipe_resource_reference(&tex->res, NULL);
     free(tex);
  }
-@@ -872,9 +993,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
+@@ -872,9 +998,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
     free(smp);
  }
  
@@ -1040,7 +1051,7 @@ index 118a3cb..d1fe60d 100644
     unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
     if (!tex->views[slot]) {
        struct pipe_sampler_view templ;
-@@ -937,6 +1101,7 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
+@@ -937,6 +1106,7 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
  struct rg_shader {
     mesa_shader_stage stage;
     void *cso;
@@ -1048,7 +1059,7 @@ index 118a3cb..d1fe60d 100644
  };
  
  rg_shader *
-@@ -948,9 +1113,11 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
+@@ -948,9 +1118,11 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
     if (!nir)
        return NULL;
     dev->screen->finalize_nir(dev->screen, nir, true);
@@ -1060,7 +1071,7 @@ index 118a3cb..d1fe60d 100644
     sh->cso = st == MESA_SHADER_VERTEX ? dev->ctx->create_vs_state(dev->ctx, &state)
                                        : dev->ctx->create_fs_state(dev->ctx, &state);
     if (!sh->cso) {
-@@ -1124,12 +1291,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+@@ -1124,12 +1296,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
  #define RG_WINDING_FLIP 0
  #endif
  
@@ -1077,7 +1088,7 @@ index 118a3cb..d1fe60d 100644
        struct pipe_rasterizer_state rs = {0};
        /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
         * .5, the first vertex provoking */
-@@ -1150,9 +1316,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+@@ -1150,9 +1321,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
        rs.point_quad_rasterization = 1;
        rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
        rs.multisample = ms;
@@ -1145,7 +1156,7 @@ index 118a3cb..d1fe60d 100644
  }
  
  void
-@@ -1244,6 +1466,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+@@ -1244,6 +1471,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
     rg_set_blend_color(dev, zero);
     rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
     rg_set_scissor(dev, 0, 0, fb.width, fb.height);
@@ -1153,7 +1164,7 @@ index 118a3cb..d1fe60d 100644
     rg_set_raster(dev, 0, 0, 0, 0);
     rg_bind_dsa(dev, NULL);
     /* each color attachment its own clear color: one clear per attachment */
-@@ -1297,6 +1520,20 @@ static enum pipe_format
+@@ -1297,6 +1525,20 @@ static enum pipe_format
  vk_vertex_format(uint32_t f)
  {
     switch (f) {
@@ -1174,7 +1185,7 @@ index 118a3cb..d1fe60d 100644
     case 9: return PIPE_FORMAT_R8_UNORM;
     case 10: return PIPE_FORMAT_R8_SNORM;
     case 13: return PIPE_FORMAT_R8_UINT;
-@@ -1426,6 +1663,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
+@@ -1426,6 +1668,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
  {
     dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
     dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
@@ -1182,7 +1193,7 @@ index 118a3cb..d1fe60d 100644
     dev->ctx->bind_blend_state(dev->ctx, rs->blend);
     dev->ctx->bind_vertex_elements_state(dev->ctx, velems ? velems->cso : dev->velems);
  }
-@@ -1447,6 +1685,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
+@@ -1447,6 +1690,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
     if (rg_debug())
        fprintf(stderr, "rg: draw mode %u first %u count %u instances %u stages 0x%x\n", mode, first_vertex, vertex_count,
                instance_count, dev->stages);
@@ -1191,7 +1202,7 @@ index 118a3cb..d1fe60d 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
  }
  
-@@ -1469,6 +1709,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
+@@ -1469,6 +1714,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
     ind.stride = stride;
     ind.draw_count = draw_count;
     struct pipe_draw_start_count_bias draw = {0};
@@ -1200,7 +1211,7 @@ index 118a3cb..d1fe60d 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, &ind, &draw, 1);
  }
  
-@@ -1487,6 +1729,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
+@@ -1487,6 +1734,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
     info.index_bounds_valid = false;
     info.max_index = ~0u;
     struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};
