@@ -102,6 +102,14 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   command buffers a window, 17-19 ms mean commit to complete (sysmem, FD_MESA_DEBUG), GPU 60 % busy, no hang;
   user: picture right, smoother than on the bridge.
 
+- 2026-12-15: GMEM for relish-metal. Mesa patch 0017 (userland/metal2/relish-mesa-0017-*.patch, relish-gpu
+  patches/mesa): a pass whose color or depth target is an imported buffer (is_shared: the IOSurfaces of CAMetalLayer
+  drawables, clamped to their own rows by 0016) renders in sysmem; every other pass keeps freedreno's GMEM/autotune
+  choice. The dispatch no longer sets FD_MESA_DEBUG=sysmem for relish processes, unless /var/local/relish-metal-sysmem
+  exists. Phone, Minecraft in a world: picture right, no hang or refusal, GPU 45-64 % busy at level 5;
+  telemetry's mean commit to complete since launch 21 ms (17-19 ms with sysmem; it includes queueing);
+  user: smoother.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

@@ -1,0 +1,22 @@
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -730,6 +730,18 @@
+    }
+ 
+    if (FD_DBG(SYSMEM))
++      sysmem = true;
++
++   /* ios-sweet (relish-metal, 0017): a pass into an imported buffer (an IOSurface: CAMetalLayer drawables) renders in
++    * sysmem. Its linear layout is clamped to the surface's own rows (0016) while GMEM's 16x4 stores would write the
++    * padded ones past it, so relish processes ran every pass in sysmem (FD_MESA_DEBUG=sysmem); Minecraft's 3D passes
++    * into its own textures now keep GMEM.
++    */
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      if (pfb->cbufs[i].texture && fd_resource(pfb->cbufs[i].texture)->b.is_shared)
++         sysmem = true;
++   }
++   if (pfb->zsbuf.texture && fd_resource(pfb->zsbuf.texture)->b.is_shared)
+       sysmem = true;
+ 
+    /* Layered rendering always needs bypass. */
