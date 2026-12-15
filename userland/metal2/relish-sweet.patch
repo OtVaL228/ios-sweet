@@ -19,10 +19,10 @@ index f993668..4e62042 100644
      pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
      pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..85a6af9 100644
+index 7a0234e..2fe9630 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
-@@ -68,6 +68,33 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
+@@ -68,6 +68,36 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
          let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
          p.optimal_tiling |= f;
      }
@@ -53,10 +53,13 @@ index 7a0234e..85a6af9 100644
 +    // caps fbfetch_coherent)
 +    d.features.insert(metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess);
 +    d.extensions.insert(metal2vulkan::device::VkExtension::ExtRasterizationOrderAttachmentAccess);
++    // per-sample shading (Apple Maps' GlowAlpha fetches its 4x MSAA color per sample): freedreno a6xx caps sample_shading;
++    // a function reading its sample index runs per sample, and nir_lower_fb_read reads the fragment's own sample
++    d.features.insert(metal2vulkan::device::VkFeature::SampleRateShading);
      // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
      let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
      for p in d.formats.formats.values_mut() {
-@@ -231,6 +258,7 @@ impl Texture {
+@@ -231,6 +261,7 @@ impl Texture {
                  TextureType::D2Array => mtl::TextureType::Type2DArray,
                  TextureType::D3 => mtl::TextureType::Type3D,
                  TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
@@ -64,7 +67,7 @@ index 7a0234e..85a6af9 100644
              },
              mtl::PixelFormat::try_from(desc.pixel_format)?,
          );
-@@ -252,6 +280,42 @@ impl Library {
+@@ -252,6 +283,42 @@ impl Library {
      pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
          self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
      }
@@ -107,7 +110,7 @@ index 7a0234e..85a6af9 100644
      /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
      pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
          let mut d = FunctionDescriptor::new(self.inner.function(name)?);
-@@ -339,6 +403,8 @@ pub enum TextureType {
+@@ -339,6 +406,8 @@ pub enum TextureType {
      D2Array = 1,
      D3 = 2,
      D2Multisample = 3,
@@ -116,7 +119,7 @@ index 7a0234e..85a6af9 100644
  }
  
  /// MTLTextureUsage bits
-@@ -449,6 +515,37 @@ struct SamplerCso {
+@@ -449,6 +518,37 @@ struct SamplerCso {
      raw: *mut rg_sampler,
  }
  
@@ -154,7 +157,7 @@ index 7a0234e..85a6af9 100644
  impl Drop for SamplerCso {
      fn drop(&mut self) {
          unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
-@@ -504,6 +601,10 @@ enum Source {
+@@ -504,6 +604,10 @@ enum Source {
      Image { slot: u32, level: u32 },
      Sampler { slot: u32, key: SamplerKey },
      Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
@@ -165,7 +168,7 @@ index 7a0234e..85a6af9 100644
  }
  
  impl Texture {
-@@ -532,7 +633,11 @@ impl Texture {
+@@ -532,7 +636,11 @@ impl Texture {
      fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
          let d = &self.0.desc;
          let s = self.level_size(level);
@@ -178,7 +181,7 @@ index 7a0234e..85a6af9 100644
          if level >= d.mipmap_level_count.max(1) || slice >= slices {
              return Err(format!("level {level} / slice {slice} out of range").into());
          }
-@@ -637,7 +742,7 @@ impl ComputePipelineState {
+@@ -637,7 +745,7 @@ impl ComputePipelineState {
          if !plan.variant.is_empty() {
              return Err("this binding shape needs a pipeline variant (not handled yet)".into());
          }
@@ -187,7 +190,7 @@ index 7a0234e..85a6af9 100644
          let sources = staged.into_iter().map(|(_, src)| src).collect();
          let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
-@@ -680,7 +785,8 @@ impl ComputePipelineState {
+@@ -680,7 +788,8 @@ impl ComputePipelineState {
  }
  
  /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
@@ -197,7 +200,7 @@ index 7a0234e..85a6af9 100644
      let (mut bindings, mut sources) = (Vec::new(), Vec::new());
          // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
          // numbering, so a combined image sampler takes the same index in both), shader images
-@@ -690,8 +796,31 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -690,8 +799,31 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
              *n - 1
          };
          let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
@@ -229,7 +232,7 @@ index 7a0234e..85a6af9 100644
              let stage = match &w.source {
                  WriteSource::Buffer { slot, .. }
                  | WriteSource::InlineBytes { slot, .. }
-@@ -711,7 +840,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -711,7 +843,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
                  }
                  WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
@@ -238,7 +241,7 @@ index 7a0234e..85a6af9 100644
                  }
                  WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
                      RG_BIND_SAMPLER,
-@@ -729,11 +858,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -729,11 +861,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      next(&mut tex),
                      Source::Combined {
                          tex: ts.index,
@@ -261,7 +264,7 @@ index 7a0234e..85a6af9 100644
                  _ => return Err(not_yet()),
              };
              bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-@@ -1131,6 +1270,8 @@ fn apply_texture_binding(
+@@ -1131,6 +1273,8 @@ fn apply_texture_binding(
          let (view, smp) = match source {
              Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
              Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
@@ -271,7 +274,7 @@ index 7a0234e..85a6af9 100644
              Source::Image { slot, level } => {
                  let t = texture(*slot)?;
 diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
-index 5845dc0..52a97d9 100644
+index 5845dc0..bab56ea 100644
 --- a/metal/src/nmb.rs
 +++ b/metal/src/nmb.rs
 @@ -206,6 +206,8 @@ enum RenderCmd {
@@ -434,7 +437,44 @@ index 5845dc0..52a97d9 100644
                  keep.push(Recorded::Blit(cmds));
              }
          }
-@@ -1778,16 +1865,65 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
+@@ -1470,6 +1557,10 @@ fn load(l: u64) -> LoadAction {
+     }
+ }
+ 
++fn dont_care_clears(l: LoadAction) -> LoadAction {
++    if l == LoadAction::DontCare { LoadAction::Clear } else { l }
++}
++
+ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
+     if !n.visibility.is_null() {
+         return Err("visibility result buffers are not supported yet".into());
+@@ -1489,7 +1580,9 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
+             texture: t.tex.clone(),
+             level: a.level as u32,
+             slice: (a.slice + a.depth_plane) as u32,
+-            load_action: load(a.load),
++            // ios-sweet (2026-12-16, Apple Maps: its 4x MSAA pass, in GMEM, loaded DontCare and every tile showed what
++            // the tile before left): a multisampled color attachment loaded DontCare is cleared (free in GMEM)
++            load_action: if t.tex.descriptor().sample_count > 1 { dont_care_clears(load(a.load)) } else { load(a.load) },
+             clear_color: a.clear,
+             resolve,
+         }));
+@@ -1502,9 +1595,12 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
+         texture: t.tex.clone(),
+         level: a.level as u32,
+         slice: a.slice as u32,
+-        load_action: if n.depth.texture.is_null() { LoadAction::DontCare } else { load(n.depth.load) },
++        // ios-sweet (2026-12-16, Apple Maps on relish-metal: old frames showing through in bands): a depth or stencil
++        // attachment loaded DontCare is cleared. Apple's tile memory starts a pass empty in practice; here a pass in
++        // sysmem (one that resolves into an IOSurface) found the last frame's depth and its draws failed the test.
++        load_action: if n.depth.texture.is_null() { LoadAction::DontCare } else { dont_care_clears(load(n.depth.load)) },
+         clear_depth: n.depth.clear[0],
+-        stencil_load_action: if n.stencil.texture.is_null() { LoadAction::DontCare } else { load(n.stencil.load) },
++        stencil_load_action: if n.stencil.texture.is_null() { LoadAction::DontCare } else { dont_care_clears(load(n.stencil.load)) },
+         clear_stencil: n.stencil.clear[0] as u32,
+     });
+     Ok(RenderPassDescriptor { colors, depth })
+@@ -1778,16 +1874,65 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
      })
  }
  
@@ -475,14 +515,14 @@ index 5845dc0..52a97d9 100644
 +
 +#[no_mangle]
 +pub unsafe extern "C" fn nmb_encoder_update_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
-+    true
-+}
-+
-+#[no_mangle]
-+pub unsafe extern "C" fn nmb_encoder_wait_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
      true
  }
  
++#[no_mangle]
++pub unsafe extern "C" fn nmb_encoder_wait_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
++    true
++}
++
 +/// ios-sweet (2026-12-15, Apple Maps): `setDepthClipMode:` (0 clip, 1 clamp), recorded, replayed as the rasterizer's
 +/// depth clamp.
 +#[no_mangle]
@@ -505,7 +545,7 @@ index 5845dc0..52a97d9 100644
  /// The store actions: gallium always stores what a pass drew.
  #[no_mangle]
  pub unsafe extern "C" fn nmb_render_set_color_store_action(_e: *mut NmbEncoder, _action: u64, _index: u32) -> bool {
-@@ -1921,6 +2057,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
+@@ -1921,6 +2066,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
      })
  }
  

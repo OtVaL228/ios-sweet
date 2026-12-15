@@ -157,6 +157,14 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   (the page's own lazy loading). Safari stays on relish-metal (relish-metal-clients: minecraftpe,
   com.apple.WebKit.GPU, com.apple.WebKit.WebContent).
 
+- 2026-12-16, Apple Maps on relish-metal (relish-metal-clients adds Maps): GlowAlpha's framebuffer fetch of a 4x
+  MSAA color needs per-sample shading: the profile names SampleRateShading (freedreno a6xx caps sample_shading).
+  Then old frames and other tiles showed through in a repeated pattern: Maps' passes load depth, stencil and its
+  multisampled color DontCare; its MSAA pass runs in GMEM (only the resolve target is an IOSurface), so each tile
+  started with what the tile before left, and the sysmem ones with the last frame's depth. relish-metal now clears a
+  depth or stencil attachment, and a multisampled color one, loaded DontCare (free in GMEM). User: the map draws
+  (roads, blocks, areas), no refusal logged for the running process.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
