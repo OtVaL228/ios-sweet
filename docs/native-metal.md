@@ -185,6 +185,21 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   every other test PASS. Apple Maps on relish-metal now looks as on the bridge (user: water edges right, screenshot:
   dark style, water, parks, labels, POIs). Any shader with such a constant table had read zeros on relish-metal.
 
+- 2026-12-16, step 3, backboardd on relish-metal (relish-metal-clients adds backboardd). Crash guard first
+  (mknmbdispatch.py, backboardd only, chosen by the list): each start on relish-metal counts in
+  /var/local/relish-guard/backboardd (the directory 0777: backboardd is not root), 60 s on it resets the count,
+  after three short runs it starts on the bridge ("rm /var/local/relish-guard/backboardd to try again"). It worked:
+  one crash loop ended on the bridge by itself. Crashes found: (1) dispatch_group_leave from
+  nmb_command_buffer_commit: a scheduled event delivered twice (or after finish delivered it) left the group once too
+  often; didSchedule now delivers once ("scheduled again (ignored)" seen 5 times). (2) After the frontend stopped
+  waiting for the GPU in waitUntilScheduled (added for Maps on 2026-12-15, not what fixed Maps, and it made every
+  backboardd frame wait for the GPU: ~11 frames a second), relish-metal's completion thread flushed imported memory
+  backboardd had already let go (SIGSEGV in rg_cpu_cache_flush): it now flushes only what vm_region_64 finds mapped.
+  Now: backboardd runs on relish-metal, no crash; 29-36 swaps/s while used, gaps up to ~0.5 s, ~130 % CPU, GPU ~55 %
+  (CPU-bound; pipeline variants compiled at draw time likely make the gaps). Missing (refused): 1D textures,
+  pixel formats 43 (BGR5A1Unorm) and 204 (ASTC), generateMipmaps (stub); screenshots come out black; user: Control
+  Center shows artifacts while opening, the keyboard glitched.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

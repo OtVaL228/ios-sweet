@@ -1431,7 +1431,15 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
   if(r.index==self.commitIndex)r.scheduledUs=took;
  }
  NSArray *handlers;
+ // 2026-12-16 (backboardd on relish-metal died in dispatch_group_leave, called from nmb_command_buffer_commit): a
+ // scheduled event delivered twice, or after finish already delivered it (a commit refused after relish-metal ran the
+ // callback), left the group once too often. Only the first delivery leaves it.
  @synchronized(self){
+  if(_schedulingDelivered){
+   static std::atomic<uint32_t> said{0};
+   if(said++<5)NBLOG(@"native-metal: command buffer #%u: scheduled again (ignored)",self.commitIndex);
+   return;
+  }
   _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
  }
  void (^run)(void)=^{
@@ -1546,31 +1554,10 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
  {static int traceCb=-1;if(traceCb<0)traceCb=access("/var/local/mtl2-trace-cb",F_OK)==0;
   static std::atomic<uint32_t> n{0};if(traceCb && ++n<=20)NBLOG(@"native-metal: trace waitUntilScheduled (surface %d)",self.drewSurface);}
  const uint64_t began=nowUs();
- // 2026-12-15 (Apple Maps black and flickering): a layer with presentsWithTransaction commits, waits until scheduled and
- // presents the drawable in its Core Animation transaction. On Apple's GPU the display is ordered after the GPU's
- // work; here backboardd may composite the surface before the GPU drew it. A command buffer that rendered into an
- // IOSurface waits until the GPU is done.
- if(self.drewSurface && !self.failedLocally){
-  nmb_command_buffer_wait(_handle,0);
-  // the CPU's view of what the GPU just drew: a surface whose seed did not change (GPU writes leave it alone) was
-  // skipped by flushSurfaces, and a CPU reader of the drawable saw stale lines (Apple Maps: black, partly drawn)
-  for(NBTexture *t in [self.drawnSurfaces copy])if(t.surface)sys_dcache_flush(IOSurfaceGetBaseAddress(t.surface),IOSurfaceGetAllocSize(t.surface));
-  // diagnostics: 64 points of the first such surfaces (what the app drew, before it presents)
-  static std::atomic<uint32_t> sampled{0};
-  const uint32_t k=++sampled;
-  if(k<=40 || k%300==0)for(NBTexture *t in [self.drawnSurfaces copy]){
-   IOSurfaceRef sf=t.surface;if(!sf || IOSurfaceGetBytesPerElement(sf)!=4)continue;
-   sys_dcache_flush(IOSurfaceGetBaseAddress(sf),IOSurfaceGetAllocSize(sf));
-   const uint8_t *base=(const uint8_t *)IOSurfaceGetBaseAddress(sf);const size_t row=IOSurfaceGetBytesPerRow(sf);
-   const size_t W=IOSurfaceGetWidth(sf),H=IOSurfaceGetHeight(sf);unsigned lit=0;uint32_t any=0;
-   for(unsigned yy=0;yy<8;yy++)for(unsigned xx=0;xx<8;xx++){
-    uint32_t px;memcpy(&px,base+(H*(2*yy+1)/16)*row+(W*(2*xx+1)/16)*4,4);
-    if(px&0x00ffffffu){lit++;if(!any)any=px;}
-   }
-   NBLOG(@"native-metal: scheduled-wait #%u surface %#x %zux%zu fmt %lu: %u/64 points not black (first %#x)",k,IOSurfaceGetID(sf),W,H,
-    (unsigned long)t.descriptor.format,lit,any);
-  }
- }
+ // 2026-12-16: no wait for the GPU here. It was added for Apple Maps' presentsWithTransaction (2026-12-15), which it did
+ // not fix (CA_DISABLE_DETACHED did), and it made every frame of backboardd, which renders into IOSurfaces and waits
+ // until scheduled each frame, wait for the GPU outright (~11 frames a second on relish-metal). One GPU ring orders
+ // an app's drawing before the compositor's reads anyway.
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
