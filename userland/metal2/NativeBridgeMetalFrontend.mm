@@ -640,6 +640,19 @@ static std::string quartzCoreCallers();
  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
  handler(function,error);
 }
+// 2026-12-15: Apple Maps (VectorKit) makes its functions with a pipeline library (an SPI form): there is none to share
+// here, so the plain form; and the descriptor forms with completion handlers, for the same callers.
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values
+                        pipelineLibrary:(id)library error:(NSError **)error {
+ (void)library;
+ if(!values){id<MTLFunction> f=[self newFunctionWithName:name];if(!f && error)*error=nbError([NSString stringWithFormat:@"function %@: %@",name,lastError()]);
+  else if(error)*error=nil;return f;}
+ return [self newFunctionWithName:name constantValues:values error:error];
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+ NSError *error=nil;id<MTLFunction> function=[self newFunctionWithDescriptor:d error:&error];
+ handler(function,error);
+}
 - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
 // The descriptor's name and constants; its specialized name only labels Metal's function and its options ask for compile-time work the
 // runtime does when the function is made.
@@ -799,6 +812,8 @@ static void dumpHangSource(NSString *tag) {
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
 @property(nonatomic) BOOL schedulingDelivered;
 @property(atomic,strong) NSMutableOrderedSet *pipelinesUsed;   // tags of the pipelines bound (hang diagnosis)
+@property(atomic) BOOL drewSurface;   // rendered into an IOSurface (a drawable): waitUntilScheduled waits for the GPU
+@property(atomic,strong) NSMutableArray *drawnSurfaces;   // those textures (diagnostics; _surfaces is emptied at completion)
 - (void)refuse:(NSString *)what;
 - (void)usedPipeline:(id)state;
 @end
@@ -980,6 +995,8 @@ static void waitForResource(id resource) {
  [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
 }
 - (void)setLineWidth:(float)width {[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
+// 2026-12-15: Apple Maps (VectorKit) sets it every frame; without it Maps died of the unrecognized selector
+- (void)setDepthClipMode:(MTLDepthClipMode)mode {[self check:nmb_render_set_depth_clip_mode(self.handle,mode) what:"setDepthClipMode"];}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
  [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
 }
@@ -1264,10 +1281,18 @@ static void scheduled(void *context);
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];self.drewSurface=YES;if(!self.drawnSurfaces)self.drawnSurfaces=[NSMutableArray array];[self.drawnSurfaces addObject:texture];}
   if(NBTexture *shadow=rotationShadowOf(texture))[_rotatedShadows addObject:shadow];   // rotated framebuffer
   [_resourceOwners addObject:texture];
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+  // 2026-12-15 (Apple Maps: 4x MSAA resolved into the drawable, which stayed black): the resolve target
+  if(a.resolveTexture){
+   if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
+   NBTexture *r=(NBTexture *)a.resolveTexture;if(r.surface){[_surfaces addObject:r];self.drewSurface=YES;if(!self.drawnSurfaces)self.drawnSurfaces=[NSMutableArray array];[self.drawnSurfaces addObject:r];}
+   if(NBTexture *shadow=rotationShadowOf(r))[_rotatedShadows addObject:shadow];
+   [_resourceOwners addObject:r];
+   out.resolve_texture=r.handle;out.resolve_level=a.resolveLevel;out.resolve_slice=a.resolveSlice;out.resolve_depth_plane=a.resolveDepthPlane;
+  }
   return true;
  };
  for(unsigned i=0;i<8;i++) {
@@ -1399,6 +1424,11 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+ // diagnostics (2026-12-15, Apple Maps black): /var/local/mtl2-trace-cb logs the first 40 commits of a process
+ static int traceCb=-1;if(traceCb<0)traceCb=access("/var/local/mtl2-trace-cb",F_OK)==0;
+ if(traceCb){static std::atomic<uint32_t> n{0};const uint32_t k=++n;
+  if(k<=40)NBLOG(@"native-metal: trace cb %u: passes %u draws %u blits %u dispatches %u, into a surface %d, surfaces %lu, label %@",k,
+   encodedWork.passes,encodedWork.draws,encodedWork.blits,encodedWork.dispatches,self.drewSurface,(unsigned long)_surfaces.count,self.label);}
  if(_rotatedShadows.count && !self.encodeFailure){   // what CA drew in landscape, into the portrait surface
   NSArray *shadows=[_rotatedShadows allObjects];[_rotatedShadows removeAllObjects];
   for(NBTexture *shadow in shadows){
@@ -1443,6 +1473,8 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
 }
 - (void)waitUntilCompleted {
  if(!self.committed)return;
+ {static int traceCb=-1;if(traceCb<0)traceCb=access("/var/local/mtl2-trace-cb",F_OK)==0;
+  static std::atomic<uint32_t> n{0};if(traceCb && ++n<=20)NBLOG(@"native-metal: trace waitUntilCompleted (surface %d)",self.drewSurface);}
  const uint64_t began=nowUs();
  if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
@@ -1450,7 +1482,34 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
 }
 - (void)waitUntilScheduled {
  if(!self.committed)return;
+ {static int traceCb=-1;if(traceCb<0)traceCb=access("/var/local/mtl2-trace-cb",F_OK)==0;
+  static std::atomic<uint32_t> n{0};if(traceCb && ++n<=20)NBLOG(@"native-metal: trace waitUntilScheduled (surface %d)",self.drewSurface);}
  const uint64_t began=nowUs();
+ // 2026-12-15 (Apple Maps black and flickering): a layer with presentsWithTransaction commits, waits until scheduled and
+ // presents the drawable in its Core Animation transaction. On Apple's GPU the display is ordered after the GPU's
+ // work; here backboardd may composite the surface before the GPU drew it. A command buffer that rendered into an
+ // IOSurface waits until the GPU is done.
+ if(self.drewSurface && !self.failedLocally){
+  nmb_command_buffer_wait(_handle,0);
+  // the CPU's view of what the GPU just drew: a surface whose seed did not change (GPU writes leave it alone) was
+  // skipped by flushSurfaces, and a CPU reader of the drawable saw stale lines (Apple Maps: black, partly drawn)
+  for(NBTexture *t in [self.drawnSurfaces copy])if(t.surface)sys_dcache_flush(IOSurfaceGetBaseAddress(t.surface),IOSurfaceGetAllocSize(t.surface));
+  // diagnostics: 64 points of the first such surfaces (what the app drew, before it presents)
+  static std::atomic<uint32_t> sampled{0};
+  const uint32_t k=++sampled;
+  if(k<=40 || k%300==0)for(NBTexture *t in [self.drawnSurfaces copy]){
+   IOSurfaceRef sf=t.surface;if(!sf || IOSurfaceGetBytesPerElement(sf)!=4)continue;
+   sys_dcache_flush(IOSurfaceGetBaseAddress(sf),IOSurfaceGetAllocSize(sf));
+   const uint8_t *base=(const uint8_t *)IOSurfaceGetBaseAddress(sf);const size_t row=IOSurfaceGetBytesPerRow(sf);
+   const size_t W=IOSurfaceGetWidth(sf),H=IOSurfaceGetHeight(sf);unsigned lit=0;uint32_t any=0;
+   for(unsigned yy=0;yy<8;yy++)for(unsigned xx=0;xx<8;xx++){
+    uint32_t px;memcpy(&px,base+(H*(2*yy+1)/16)*row+(W*(2*xx+1)/16)*4,4);
+    if(px&0x00ffffffu){lit++;if(!any)any=px;}
+   }
+   NBLOG(@"native-metal: scheduled-wait #%u surface %#x %zux%zu fmt %lu: %u/64 points not black (first %#x)",k,IOSurfaceGetID(sf),W,H,
+    (unsigned long)t.descriptor.format,lit,any);
+  }
+ }
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }

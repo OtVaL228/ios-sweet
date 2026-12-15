@@ -14,6 +14,7 @@
 #import <objc/message.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -181,6 +182,39 @@ static void sm2_drawable_hook(id self, SEL sel, CGSize size)
 	}
 	((void (*)(id, SEL, CGSize))sm2_old_drawable)(self, sel, size);
 }
+/* 2026-12-15 (Apple Maps black and flickering; it never calls presentDrawable: on a command buffer): the first layers'
+ * drawables, with how the layer presents (pixel format, framebufferOnly, presentsWithTransaction, the drawable's
+ * texture class and size). */
+static IMP sm2_old_next;
+static id sm2_next_hook(id self, SEL sel)
+{
+	id d = ((id(*)(id, SEL))sm2_old_next)(self, sel);
+	static int said;
+	if (said < 6) {
+		said++;
+		id t = d ? ((id(*)(id, SEL))objc_msgSend)(d, sel_registerName("texture")) : nil;
+		unsigned long pf = ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("pixelFormat"));
+		BOOL fbo = ((BOOL(*)(id, SEL))objc_msgSend)(self, sel_registerName("framebufferOnly"));
+		BOOL txn = ((BOOL(*)(id, SEL))objc_msgSend)(self, sel_registerName("presentsWithTransaction"));
+		unsigned long w = t ? ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("width")) : 0;
+		unsigned long h = t ? ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("height")) : 0;
+		sm2_log("CAMetalLayer %p nextDrawable %p: format %lu framebufferOnly %d presentsWithTransaction %d texture %s %lux%lu", self, d,
+		    pf, fbo, txn, t ? object_getClassName(t) : "nil", w, h);
+	}
+	return d;
+}
+
+static IMP sm2_old_present;
+static void sm2_present_hook(id self, SEL sel)
+{
+	static int said;
+	if (said < 10) {
+		said++;
+		sm2_log("CAMetalDrawable %p present (direct)%s", self, pthread_main_np() ? " on the main thread" : "");
+	}
+	((void (*)(id, SEL))sm2_old_present)(self, sel);
+}
+
 static void sm2_render_scale(void)
 {
 	char path[160];
@@ -194,6 +228,13 @@ static void sm2_render_scale(void)
 	Method m = layer ? class_getInstanceMethod(layer, sel_registerName("setDrawableSize:")) : NULL;
 	if (m)
 		sm2_old_drawable = method_setImplementation(m, (IMP)sm2_drawable_hook);
+	Class drawable = objc_getClass("CAMetalDrawable");
+	Method mp = drawable ? class_getInstanceMethod(drawable, sel_registerName("present")) : NULL;
+	if (mp)
+		sm2_old_present = method_setImplementation(mp, (IMP)sm2_present_hook);
+	Method mn2 = layer ? class_getInstanceMethod(layer, sel_registerName("nextDrawable")) : NULL;
+	if (mn2)
+		sm2_old_next = method_setImplementation(mn2, (IMP)sm2_next_hook);
 	if (sm2_scale <= 0)
 		return;
 	Class screen = objc_getClass("UIScreen");

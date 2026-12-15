@@ -50,6 +50,9 @@ static void relish_attachment(struct RelishPassAttachment *to, const struct NmbP
     memset(to, 0, sizeof *to);
     to->texture = from->texture; to->level = from->level; to->slice = from->slice; to->depth_plane = from->depth_plane;
     to->load = from->load; to->store = from->store; memcpy(to->clear, from->clear, sizeof to->clear);
+    to->resolve_texture = from->resolve_texture; to->resolve_level = from->resolve_level;
+    to->resolve_slice = from->resolve_slice; to->resolve_depth_plane = from->resolve_depth_plane;
+    to->resolve_filter = from->resolve_filter;
 }
 '''
 anchor = 'const char * m2v_nmb_last_error(void);'

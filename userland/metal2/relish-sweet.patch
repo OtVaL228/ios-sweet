@@ -196,18 +196,19 @@ index 7a0234e..2733d8a 100644
              Source::Image { slot, level } => {
                  let t = texture(*slot)?;
 diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
-index 5845dc0..f3257db 100644
+index 5845dc0..8351a61 100644
 --- a/metal/src/nmb.rs
 +++ b/metal/src/nmb.rs
-@@ -206,6 +206,7 @@ enum RenderCmd {
+@@ -206,6 +206,8 @@ enum RenderCmd {
      Raster(CullMode, Winding, bool),
      StencilRef(u32, u32),
      BlendColor([f32; 4]),
 +    DepthBias([f32; 3]),
++    DepthClamp(bool),
      Draw(PrimitiveType, u32, u32, u32, u32),
      DrawIndexed(PrimitiveType, u32, IndexType, Buffer, u64, u32, i32, u32),
      DrawIndirect(PrimitiveType, Buffer, u64),
-@@ -216,6 +217,10 @@ enum BlitCmd {
+@@ -216,6 +218,10 @@ enum BlitCmd {
      CopyBuffer(Buffer, u64, Buffer, u64, u64),
      Fill(Buffer, u64, u64, u8),
      CopyTexture(Texture, u32, u32, [u32; 3], [u32; 3], Texture, u32, u32, [u32; 3]),
@@ -218,7 +219,7 @@ index 5845dc0..f3257db 100644
  }
  
  enum Recorded {
-@@ -481,6 +486,7 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
+@@ -481,6 +487,7 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
          3 => TextureType::D2Array,
          4 => TextureType::D2Multisample,
          7 => TextureType::D3,
@@ -226,7 +227,7 @@ index 5845dc0..f3257db 100644
          t => return Err(format!("texture type {t} is not supported yet").into()),
      };
      // MTLTextureSwizzle: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha; identity is R G B A = 2 3 4 5
-@@ -554,6 +560,7 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
+@@ -554,6 +561,7 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
              TextureType::D2Array => 3,
              TextureType::D2Multisample => 4,
              TextureType::D3 => 7,
@@ -234,7 +235,7 @@ index 5845dc0..f3257db 100644
          },
          format: d.pixel_format as u64,
          width: d.width as u64,
-@@ -642,6 +649,19 @@ pub unsafe extern "C" fn nmb_library_function_name(l: *const NmbLibrary, index:
+@@ -642,6 +650,19 @@ pub unsafe extern "C" fn nmb_library_function_name(l: *const NmbLibrary, index:
      })
  }
  
@@ -254,7 +255,7 @@ index 5845dc0..f3257db 100644
  fn function(lib: &Library, name: *const c_char, constants: FunctionConstantValues) -> Result<NmbFunction> {
      let name = unsafe { CStr::from_ptr(name.as_ref().ok_or("function name is null")?) }.to_str()?.to_string();
      let stage = lib.function_list().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| format!("no function {name}"))?;
-@@ -693,6 +713,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
+@@ -693,6 +714,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
  }
  
  /// MTLFunctionType: 1 vertex, 2 fragment, 3 kernel, 5 visible, 7 mesh, 8 object
@@ -296,7 +297,7 @@ index 5845dc0..f3257db 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
      match unsafe { f.as_ref() }.map(|f| f.stage) {
-@@ -1180,6 +1235,14 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+@@ -1180,6 +1236,14 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
                              tex(s, &mut add);
                              tex(d, &mut add);
                          }
@@ -311,15 +312,16 @@ index 5845dc0..f3257db 100644
                      }
                  }
              }
-@@ -1233,6 +1296,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1233,6 +1297,8 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                                  }
                                  RenderCmd::StencilRef(f, b) => enc.set_stencil_reference_values(*f, *b),
                                  RenderCmd::BlendColor(c) => enc.set_blend_color(*c),
 +                                RenderCmd::DepthBias(b) => enc.set_depth_bias(b[0], b[1], b[2]),
++                                RenderCmd::DepthClamp(c) => enc.set_depth_clamp(*c),
                                  RenderCmd::Draw(ty, start, count, inst, base) => enc.draw_primitives(*ty, *start, *count, *inst, *base),
                                  RenderCmd::DrawIndexed(ty, count, it, ib, off, inst, bv, bi) => {
                                      enc.draw_indexed_primitives(*ty, *count, *it, ib, *off, *inst, *bv, *bi)
-@@ -1253,6 +1317,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1253,6 +1319,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                  keep.push(Recorded::Render(pass, cmds));
              }
              Recorded::Blit(cmds) => {
@@ -327,7 +329,7 @@ index 5845dc0..f3257db 100644
                  let mut enc = cb.blit_command_encoder();
                  for c in &cmds {
                      match c {
-@@ -1261,9 +1326,29 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1261,9 +1328,29 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                          BlitCmd::CopyTexture(s, ss, sl, so, size, d, ds, dl, dorig) => {
                              enc.copy_from_texture(s, *ss, *sl, *so, *size, d, *ds, *dl, *dorig)
                          }
@@ -357,28 +359,66 @@ index 5845dc0..f3257db 100644
                  keep.push(Recorded::Blit(cmds));
              }
          }
-@@ -1778,14 +1863,13 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
+@@ -1778,16 +1865,53 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
      })
  }
  
 -/// Only no bias yet.
-+/// ios-sweet: recorded, replayed as gallium's polygon offset (relish_gallium.c rg_set_depth_bias).
++/// ios-sweet (2026-12-15, Apple Maps): MTLFence. relish-metal replays every encoder of a device in commit order on one
++/// gallium context, and freedreno orders a resource's writes before its reads itself, so what a fence orders (one
++/// encoder's untracked writes before another's reads, in one queue) already holds: a fence is an object with nothing
++/// to do. The stubs answered NULL, Maps got a nil fence and every command buffer that used one was refused.
++pub struct NmbFence(u8);
++
  #[no_mangle]
 -pub unsafe extern "C" fn nmb_render_set_depth_bias(_e: *mut NmbEncoder, bias: f32, slope_scale: f32, _clamp: f32) -> bool {
 -    if bias != 0.0 || slope_scale != 0.0 {
 -        set_error("depth bias is not supported yet");
 -        return false;
--    }
--    true
++pub unsafe extern "C" fn nmb_fence_new(_d: *mut NmbDevice) -> *mut NmbFence {
++    Box::into_raw(Box::new(NmbFence(0)))
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn nmb_fence_release(f: *mut NmbFence) {
++    if !f.is_null() {
++        drop(unsafe { Box::from_raw(f) });
+     }
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn nmb_encoder_update_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
+     true
+ }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn nmb_encoder_wait_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
++    true
++}
++
++/// ios-sweet (2026-12-15, Apple Maps): `setDepthClipMode:` (0 clip, 1 clamp), recorded, replayed as the rasterizer's
++/// depth clamp.
++#[no_mangle]
++pub unsafe extern "C" fn nmb_render_set_depth_clip_mode(e: *mut NmbEncoder, mode: u64) -> bool {
++    entry(false, || {
++        render_cmds(e)?.push(RenderCmd::DepthClamp(mode == 1));
++        Ok(true)
++    })
++}
++
++/// ios-sweet: recorded, replayed as gallium's polygon offset (relish_gallium.c rg_set_depth_bias).
++#[no_mangle]
 +pub unsafe extern "C" fn nmb_render_set_depth_bias(e: *mut NmbEncoder, bias: f32, slope_scale: f32, clamp: f32) -> bool {
 +    entry(false, || {
 +        render_cmds(e)?.push(RenderCmd::DepthBias([bias, slope_scale, clamp]));
 +        Ok(true)
 +    })
- }
- 
++}
++
  /// The store actions: gallium always stores what a pass drew.
-@@ -1921,6 +2005,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_render_set_color_store_action(_e: *mut NmbEncoder, _action: u64, _index: u32) -> bool {
+@@ -1921,6 +2045,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
      })
  }
  
@@ -416,7 +456,7 @@ index 5845dc0..f3257db 100644
  
  /// The frontend's command buffers name what they keep alive until completion; recorded commands already hold every
 diff --git a/metal/src/nmb_stubs.rs b/metal/src/nmb_stubs.rs
-index 8aca506..ba5e57d 100644
+index 8aca506..9187acc 100644
 --- a/metal/src/nmb_stubs.rs
 +++ b/metal/src/nmb_stubs.rs
 @@ -361,18 +361,6 @@ pub unsafe extern "C" fn nmb_function_constant_at(_a0: *mut c_void, _a1: u32, _a
@@ -438,7 +478,50 @@ index 8aca506..ba5e57d 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_function_new_zero_constants(_a0: *mut c_void, _a1: *mut c_void) -> *mut c_void {
      missing("nmb_function_new_zero_constants");
-@@ -609,18 +597,6 @@ pub unsafe extern "C" fn nmb_render_draw_patches(_a0: *mut c_void, _a1: u32, _a2
+@@ -485,29 +473,6 @@ pub unsafe extern "C" fn nmb_command_buffer_wait_event(_a0: *mut c_void, _a1: *m
+     false
+ }
+ 
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_fence_new(_a0: *mut c_void) -> *mut c_void {
+-    missing("nmb_fence_new");
+-    std::ptr::null_mut()
+-}
+-
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_fence_release(_a0: *mut c_void) {
+-    missing("nmb_fence_release");
+-}
+-
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_encoder_update_fence(_a0: *mut c_void, _a1: *mut c_void, _a2: u64) -> bool {
+-    missing("nmb_encoder_update_fence");
+-    false
+-}
+-
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_encoder_wait_fence(_a0: *mut c_void, _a1: *mut c_void, _a2: u64) -> bool {
+-    missing("nmb_encoder_wait_fence");
+-    false
+-}
+-
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_encoder_use_resource(_a0: *mut c_void, _a1: *mut c_void, _a2: *mut c_void, _a3: u64, _a4: u64) -> bool {
+     missing("nmb_encoder_use_resource");
+@@ -585,12 +550,6 @@ pub unsafe extern "C" fn nmb_render_set_visibility_mode(_a0: *mut c_void, _a1: u
+     false
+ }
+ 
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_render_set_depth_clip_mode(_a0: *mut c_void, _a1: u64) -> bool {
+-    missing("nmb_render_set_depth_clip_mode");
+-    false
+-}
+-
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_render_set_tessellation_factor_buffer(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64) -> bool {
+     missing("nmb_render_set_tessellation_factor_buffer");
+@@ -609,18 +568,6 @@ pub unsafe extern "C" fn nmb_render_draw_patches(_a0: *mut c_void, _a1: u32, _a2
      false
  }
  

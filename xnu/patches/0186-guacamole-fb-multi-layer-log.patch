@@ -1,0 +1,61 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -52,6 +52,7 @@
+ 	/* 0153: what CoreAnimation does between frames: vsyncs delivered, gaps between swaps, every selector */
+ 	uint32_t vsync_sent, gap17, gap34, gap50, gap_more;
+ 	uint32_t ticks, gpu_busy_ticks;         /* 0155: vsync ticks, and those with GPU work still running */
++	uint32_t multi;                         /* 0186: swaps with more than one layer */
+ 	uint32_t sel[128];
+ } sweet_fb_stats;
+ 
+@@ -430,8 +431,8 @@
+ 				}
+ 			}
+ 			sels[at] = 0;
+-			IOLog("SWEET FB: 5s: vsyncs sent %u; swap gaps <17 ms %u, <34 %u, <50 %u, more %u; GPU busy at %u%% of vsyncs; selectors%s\n",
+-			    sweet_fb_stats.vsync_sent, sweet_fb_stats.gap17, sweet_fb_stats.gap34, sweet_fb_stats.gap50,
++			IOLog("SWEET FB: 5s: vsyncs sent %u; multi-layer swaps %u; swap gaps <17 ms %u, <34 %u, <50 %u, more %u; GPU busy at %u%% of vsyncs; selectors%s\n",
++			    sweet_fb_stats.vsync_sent, sweet_fb_stats.multi, sweet_fb_stats.gap17, sweet_fb_stats.gap34, sweet_fb_stats.gap50,
+ 			    sweet_fb_stats.gap_more, sweet_fb_stats.ticks ? sweet_fb_stats.gpu_busy_ticks * 100 / sweet_fb_stats.ticks : 0,
+ 			    sels);
+ 		}
+@@ -604,6 +605,38 @@
+ 	sweet_fb_stats.last_swap = now;
+ 	sweet_fb_stats.swaps++;
+ 	/*
++	 * 0186: Apple Maps showed black and flickering while its frames were right (and a screenshot, which CoreAnimation
++	 * renders itself, showed the map). present() copies every enabled layer in turn without blending: a swap of more
++	 * than one layer may cover one with another. Counted, and the first 40 such swaps logged (surface, size, format,
++	 * source and destination rects per layer).
++	 */
++	{
++		uint32_t m = get32(rec, 0x104), nl = 0;
++		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++			nl += (m & (1u << l)) && get32(rec, 0x54 + 4 * l) != 0;
++		}
++		if (nl > 1) {
++			static uint32_t told;
++			sweet_fb_stats.multi++;
++			if (told < 40) {
++				told++;
++				for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++					uint32_t id = get32(rec, 0x54 + 4 * l);
++					if (!(m & (1u << l)) || id == 0) {
++						continue;
++					}
++					SweetSurface *s = sweet_surface_copy(id);
++					const uint8_t *a = rec + 0x64 + 16 * l, *b = rec + 0xc4 + 16 * l;
++					IOLog("SWEET FB: multi %u: layer %u surface %u %ux%u fmt 0x%x a %d,%d %dx%d b %d,%d %dx%d\n", told, l, id,
++					    s ? s->width : 0, s ? s->height : 0, s ? s->pixelFormat : 0, (int)get32(a, 0), (int)get32(a, 4),
++					    (int)get32(a, 8), (int)get32(a, 12), (int)get32(b, 0), (int)get32(b, 4), (int)get32(b, 8),
++					    (int)get32(b, 12));
++					OSSafeReleaseNULL(s);
++				}
++			}
++		}
++	}
++	/*
+ 	 * 0150: the GPU present right away. The blit goes on the ring behind the frame's own drawing, which
+ 	 * CoreAnimation submitted before this swap, so the GPU orders them and nothing waits here; the vsync
+ 	 * timer waited for the next tick and then for the fence (0145), and a frame whose GPU work missed a

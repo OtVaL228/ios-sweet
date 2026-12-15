@@ -215,6 +215,10 @@ struct NmbPassAttachment {
     NmbTexture *texture;
     uint64_t level, slice, depth_plane, load, store;
     double clear[4]; /* color, or clear[0] depth / stencil */
+    /* 2026-12-15: the multisample resolve target (store 2/3), null for none; resolve_filter for depth (Metal's raw
+     * MTLMultisampleDepthResolveFilter). The same layout as Project Relish's relish-metal pass attachment. */
+    NmbTexture *resolve_texture;
+    uint64_t resolve_level, resolve_slice, resolve_depth_plane, resolve_filter;
 };
 struct NmbRenderPassDescriptor {
     struct NmbPassAttachment colors[8], depth, stencil;
@@ -245,6 +249,8 @@ bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t bac
 bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
+/* setDepthClipMode: Metal's raw mode (0 clip, 1 clamp) */
+bool nmb_render_set_depth_clip_mode(NmbEncoder *, uint64_t mode);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
 bool nmb_render_draw_indexed(NmbEncoder *, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices, uint64_t offset,

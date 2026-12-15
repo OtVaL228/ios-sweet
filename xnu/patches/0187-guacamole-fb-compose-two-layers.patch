@@ -1,0 +1,128 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -211,6 +211,7 @@
+ 	void publishRefresh(void);
+ 	void presentScaled(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
+ 	    int32_t w, int32_t h);
++	bool presentBlend2(const uint8_t *rec, uint32_t lo, uint32_t hi);
+ };
+ 
+ /*
+@@ -1126,6 +1127,87 @@
+ 		    px0, py0, px1, py1, n, fence);
+ 	}
+ 	return 1;
++}
++
++/*
++ * 0187: two layers, both covering the logical display from their surfaces' origin (CoreAnimation's swap for an app
++ * whose CAMetalLayer it shows on a layer of its own: layer 0 the app's drawable, layer 1 everything else, transparent
++ * where the drawable shows; Apple Maps). present() copied one over the other, so the map was covered by the
++ * transparent pixels (black) and flickered between such swaps and single-layer ones. Here every panel pixel takes the
++ * logical pixel it falls in (presentScaled's nearest neighbour) of both surfaces, the upper one over the lower one
++ * (premultiplied alpha, CoreAnimation's), written once into the panel. false: not this shape, the old path.
++ */
++bool
++AppleCLCD::presentBlend2(const uint8_t *rec, uint32_t lo, uint32_t hi)
++{
++	static uint16_t xmap[4096];
++	static uint32_t xmapW, xmapLW;
++	if (!fScaleUp || fWidth > 4096 || fLogicalW == 0 || fLogicalH == 0) {
++		return false;
++	}
++	SweetSurface *s[2] = { sweet_surface_copy(get32(rec, 0x54 + 4 * lo)), sweet_surface_copy(get32(rec, 0x54 + 4 * hi)) };
++	bool ok = true;
++	for (unsigned i = 0; i < 2 && ok; i++) {
++		uint32_t l = i ? hi : lo;
++		const uint8_t *a = rec + 0x64 + 16 * l, *b = rec + 0xc4 + 16 * l;
++		ok = s[i] != NULL && s[i] != fSurface && s[i]->memory != NULL && s[i]->kernelAddress() != 0 &&
++		    (s[i]->bytesPerElement ? s[i]->bytesPerElement : 4) == 4 && s[i]->elementWidth == 1 && s[i]->elementHeight == 1 &&
++		    s[i]->width >= fLogicalW && s[i]->height >= fLogicalH && get32(a, 0) == 0 && get32(a, 4) == 0 &&
++		    get32(b, 0) == 0 && get32(b, 4) == 0 && (get32(b, 8) == 0 || get32(b, 8) == fLogicalW) &&
++		    (get32(b, 12) == 0 || get32(b, 12) == fLogicalH) &&
++		    (uint64_t)s[i]->offset + (uint64_t)(fLogicalH - 1) * s[i]->bytesPerRow + (uint64_t)fLogicalW * 4 <=
++		    s[i]->memory->getLength();
++	}
++	if (!ok) {
++		OSSafeReleaseNULL(s[0]);
++		OSSafeReleaseNULL(s[1]);
++		return false;
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		s[i]->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, s[i]->memory->getLength());
++	}
++	if (xmapW != fWidth || xmapLW != fLogicalW) {
++		for (uint32_t px = 0; px < fWidth; px++) {
++			xmap[px] = (uint16_t)((uint64_t)px * fLogicalW / fWidth);
++		}
++		xmapW = fWidth;
++		xmapLW = fLogicalW;
++	}
++	const uint8_t *b0 = (const uint8_t *)s[0]->kernelAddress() + s[0]->offset;
++	const uint8_t *b1 = (const uint8_t *)s[1]->kernelAddress() + s[1]->offset;
++	uint32_t r0 = s[0]->bytesPerRow, r1 = s[1]->bytesPerRow;
++	for (uint32_t py = 0; py < fHeight; py++) {
++		uint32_t ly = (uint32_t)((uint64_t)py * fLogicalH / fHeight);
++		const uint32_t *lrow = (const uint32_t *)(b0 + (uint64_t)ly * r0);
++		const uint32_t *hrow = (const uint32_t *)(b1 + (uint64_t)ly * r1);
++		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
++		for (uint32_t px = 0; px < fWidth; px++) {
++			uint32_t lx = xmap[px], t = hrow[lx], a = t >> 24, v;
++			if (a == 255) {
++				v = t;
++			} else if (a == 0) {
++				v = lrow[lx];
++			} else {
++				/* premultiplied: out = top + bottom * (255 - a) / 255, two channels at a time */
++				uint32_t d = lrow[lx], k = 255 - a;
++				uint32_t rb = ((d & 0x00ff00ffu) * k + 0x00800080u), ga = (((d >> 8) & 0x00ff00ffu) * k + 0x00800080u);
++				rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++				ga = ((ga + ((ga >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++				uint32_t under = rb | (ga << 8);
++				/* saturating add per byte */
++				uint32_t sum = 0;
++				for (unsigned c = 0; c < 32; c += 8) {
++					uint32_t x = ((t >> c) & 255u) + ((under >> c) & 255u);
++					sum |= (x > 255u ? 255u : x) << c;
++				}
++				v = sum;
++			}
++			out[px] = v;
++		}
++	}
++	OSSafeReleaseNULL(s[0]);
++	OSSafeReleaseNULL(s[1]);
++	return true;
+ }
+ 
+ void
+@@ -1136,6 +1218,28 @@
+ 
+ 	pauseConsole();
+ 
++	{
++		/* 0187: two layers composed with alpha (presentBlend2) */
++		uint32_t lo = SWEET_FB_LAYERS, hi = SWEET_FB_LAYERS, nl = 0;
++		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++			if ((mask & (1u << l)) && get32(rec, 0x54 + 4 * l) != 0) {
++				nl++;
++				if (lo == SWEET_FB_LAYERS) {
++					lo = l;
++				} else {
++					hi = l;
++				}
++			}
++		}
++		if (nl == 2 && presentBlend2(rec, lo, hi)) {
++			static uint32_t told;
++			if (told++ < 3) {
++				IOLog("SWEET FB: two layers (%u under %u) composed with alpha\n", lo, hi);
++			}
++			return;
++		}
++	}
++
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;

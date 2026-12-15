@@ -1735,6 +1735,13 @@ pub struct NmbPassAttachment {
     pub load: u64,
     pub store: u64,
     pub clear: [f64; 4],
+    /// 2026-12-15 (Apple Maps renders 4x MSAA and resolves into its drawable; with no resolve here every frame stayed
+    /// black): the multisample resolve target, null for none.
+    pub resolve_texture: *mut NmbTexture,
+    pub resolve_level: u64,
+    pub resolve_slice: u64,
+    pub resolve_depth_plane: u64,
+    pub resolve_filter: u64,
 }
 
 #[repr(C)]
@@ -1767,6 +1774,12 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
             slot.load_action = LoadAction::from_raw(a.load).map_err(e("load action"))?;
             slot.store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
             slot.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
+            if !a.resolve_texture.is_null() {
+                slot.resolve_texture = Some(get(a.resolve_texture)?.0.clone());
+                slot.resolve_level = a.resolve_level;
+                slot.resolve_slice = a.resolve_slice;
+                slot.resolve_depth_plane = a.resolve_depth_plane;
+            }
         }
         let depth = &mut pass.depth_attachment;
         depth.texture = texture_of(&d.depth)?;
@@ -1776,6 +1789,12 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         depth.load_action = LoadAction::from_raw(d.depth.load).map_err(e("load action"))?;
         depth.store_action = StoreAction::from_raw(d.depth.store).map_err(e("store action"))?;
         depth.clear_depth = d.depth.clear[0];
+        if !d.depth.resolve_texture.is_null() {
+            depth.resolve_texture = Some(get(d.depth.resolve_texture)?.0.clone());
+            depth.resolve_level = d.depth.resolve_level;
+            depth.resolve_slice = d.depth.resolve_slice;
+            depth.resolve_depth_plane = d.depth.resolve_depth_plane;
+        }
         let stencil = &mut pass.stencil_attachment;
         stencil.texture = texture_of(&d.stencil)?;
         stencil.level = d.stencil.level;
@@ -1784,6 +1803,12 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         stencil.load_action = LoadAction::from_raw(d.stencil.load).map_err(e("load action"))?;
         stencil.store_action = StoreAction::from_raw(d.stencil.store).map_err(e("store action"))?;
         stencil.clear_stencil = d.stencil.clear[0] as u32;
+        if !d.stencil.resolve_texture.is_null() {
+            stencil.resolve_texture = Some(get(d.stencil.resolve_texture)?.0.clone());
+            stencil.resolve_level = d.stencil.resolve_level;
+            stencil.resolve_slice = d.stencil.resolve_slice;
+            stencil.resolve_depth_plane = d.stencil.resolve_depth_plane;
+        }
         pass.render_target_width = d.width;
         pass.render_target_height = d.height;
         pass.render_target_array_length = d.array_length;
@@ -2034,6 +2059,21 @@ pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32,
 pub extern "C" fn nmb_render_set_line_width(encoder: *mut NmbEncoder, width: f32) -> bool {
     guard(false, || {
         render(encoder)?.set_line_width(width).map_err(e("line width"))?;
+        Ok(true)
+    })
+}
+
+/// `setDepthClipMode:` (Metal's raw mode: 0 clip, 1 clamp). 2026-12-15: Apple Maps (VectorKit) calls it every frame;
+/// the frontend lacked it and Maps died of the unrecognized selector.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+    guard(false, || {
+        let mode = match mode {
+            0 => metal2vulkan::metal::DepthClipMode::Clip,
+            1 => metal2vulkan::metal::DepthClipMode::Clamp,
+            _ => return Err(format!("depth clip mode {mode}").into()),
+        };
+        render(encoder)?.set_depth_clip_mode(mode).map_err(e("depth clip mode"))?;
         Ok(true)
     })
 }

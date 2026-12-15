@@ -798,6 +798,29 @@ Result on the bridge: 12 pipelines, 118877 draws in the first window, drawables 
   mean commit to complete (50 ms max), GPU 56-92 % busy; user: "стало намного плавнее". On the phone:
   /var/local/mtl2-scale-minecraftpe = 2 (delete it for full resolution; a game restart is enough).
 
+### Apple Maps on Metal (2026-12-15)
+
+Maps was added to /var/local/mtl2-clients (it had no Metal device, CPU paths). In turn:
+- crashes of unrecognized selectors on our objects: -[NBRenderEncoder setDepthClipMode:] (now nmb_render_set_depth_clip_mode
+  in the bridge and relish-metal) and -[NBLibrary newFunctionWithName:constantValues:pipelineLibrary:error:] (the plain
+  form, no pipeline library to share; also the descriptor form with a completion handler);
+- relish-metal answered nmb_fence_new with NULL (a stub) and every command buffer with a fence was refused: fences are
+  now objects with nothing to do (relish-metal replays in commit order on one gallium context);
+- black frames: VectorKit draws 4x MSAA and resolves into its drawable; the nmb ABI had no resolve target, so the
+  drawable was never written. NmbPassAttachment now carries resolve_texture/level/slice/depth_plane/filter, the same
+  layout as relish-metal's pass attachment (the dispatch copies them through);
+- still black and flickering with right frames (sampled after the GPU: 64/64 points lit), while screenshots showed
+  the map: CoreAnimation showed Maps' CAMetalLayer on a display layer of its own ("detached"): swaps of two layers,
+  0 the drawable and 1 everything else, transparent over it (xnu 0186 logs them; `multi-layer swaps` in the 5 s
+  line). SweetFramebuffer copies layers one over the other; Maps' drawables live in the GPU pool with no kernel
+  mapping, so 0187's CPU alpha composition of two layers does not take them. QuartzCore's CA_DISABLE_DETACHED=1 in
+  backboardd's environment keeps every layer in CoreAnimation's own composition: sweet-bbd (userland/bbd) now reads
+  KEY=VALUE lines from /var/local/bbd-env. Multi-layer swaps 0, no flicker.
+- slow (bridge, 4x MSAA at 1125x2436 in sysmem): /var/local/mtl2-tu-debug-Maps empty (GMEM) and
+  /var/local/mtl2-scale-Maps = 2 (750x1624). User: smoother, picture right.
+Not done: Maps on relish-metal shows the same frames but its GlowAlpha pipelines use framebuffer fetch, which
+relish-metal's profile lacks (refused); Maps stays on the bridge.
+
 ## Files app
 
 On My iPhone is FileProvider's LocalStorage domain on FPFS, which iOS 16

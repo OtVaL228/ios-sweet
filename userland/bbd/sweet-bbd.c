@@ -9,6 +9,12 @@
  * The library is left out when it is not there or the boot-args say
  * sweetbbd=0, so a broken library can be switched off without touching the
  * root. Written for ios-sweet after the idea of topaz's bbd_wrap.c.
+ *
+ * 2026-12-15: KEY=VALUE lines of /var/local/bbd-env go into backboardd's
+ * environment ('#' comments). CA_DISABLE_DETACHED=1 there keeps every layer
+ * in CoreAnimation's own composition: our display (xnu SweetFramebuffer)
+ * shows one layer, and a CAMetalLayer shown on a layer of its own (Apple
+ * Maps) was covered by the other one (black, flickering).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +46,19 @@ int
 main(int argc, char **argv)
 {
 	(void)argc;
+	FILE *env = fopen("/var/local/bbd-env", "r");
+	if (env) {
+		char line[512];
+		while (fgets(line, sizeof(line), env)) {
+			line[strcspn(line, "\r\n")] = '\0';
+			char *eq = strchr(line, '=');
+			if (line[0] != '#' && eq && eq != line) {
+				*eq = '\0';
+				setenv(line, eq + 1, 1);
+			}
+		}
+		fclose(env);
+	}
 	if (access(LIBRARY, R_OK) == 0 && !switched_off()) {
 		const char *old = getenv("DYLD_INSERT_LIBRARIES");
 		char value[1024];
