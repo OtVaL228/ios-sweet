@@ -17,6 +17,10 @@ if xcrun -sdk iphoneos -f metal >/dev/null 2>&1; then
 	xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -c rotate.metal -o out/rotate.air &&
 	xcrun -sdk iphoneos metallib out/rotate.air -o out/rotate.metallib &&
 	{ echo "/* generated from rotate.metal (xcrun metal / metallib, see build.sh) */"; xxd -i -n kRotationMetallib out/rotate.metallib; } > rotate_metallib.h
+	# the YCbCr -> RGB pass for drivers without YCbCr textures (relish-metal), the same way
+	xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -c ycbcr.metal -o out/ycbcr.air &&
+	xcrun -sdk iphoneos metallib out/ycbcr.air -o out/ycbcr.metallib &&
+	{ echo "/* generated from ycbcr.metal (xcrun metal / metallib, see build.sh) */"; xxd -i -n kYCbCrMetallib out/ycbcr.metallib; } > ycbcr_metallib.h
 fi
 rm -rf "$B" && mkdir -p "$B"
 # RELISH_GPU=../metal-work/relish-gpu (docs/native-metal.md, step 4): each process chooses relish-metal

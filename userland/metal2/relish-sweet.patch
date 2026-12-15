@@ -11,7 +11,7 @@ index f993668..d358eda 100644
      pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
      pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..1634fee 100644
+index 7a0234e..2733d8a 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
 @@ -68,6 +68,16 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
@@ -91,7 +91,54 @@ index 7a0234e..1634fee 100644
  }
  
  /// MTLTextureUsage bits
-@@ -532,7 +581,11 @@ impl Texture {
+@@ -449,6 +498,37 @@ struct SamplerCso {
+     raw: *mut rg_sampler,
+ }
+ 
++impl std::fmt::Debug for SamplerCso {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "SamplerCso({:p})", self.raw)
++    }
++}
++
++/// ios-sweet (2026-12-15): a shader's constexpr sampler, the layout binding's immutable sampler (metal2vulkan's
++/// `SamplerSource::Immutable`), as a gallium sampler state of its own. QuartzCore-style and our YCbCr shaders declare
++/// them; every such draw was refused.
++fn immutable_cso(dev: &Rc<DeviceInner>, v: &vk::SamplerDesc) -> Result<Rc<SamplerCso>> {
++    let d = rg_sampler_desc {
++        mag_filter: v.mag_filter.as_raw(),
++        min_filter: v.min_filter.as_raw(),
++        mipmap_mode: v.mipmap_mode.as_raw(),
++        address: [v.address_mode_u.as_raw(), v.address_mode_v.as_raw(), v.address_mode_w.as_raw()],
++        lod_bias: v.mip_lod_bias,
++        min_lod: v.min_lod,
++        max_lod: v.max_lod,
++        max_anisotropy: v.max_anisotropy.unwrap_or(0.0),
++        compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
++        border_color: v.border_color.as_raw(),
++        reduction: v.reduction.as_raw(),
++        unnormalized: 0,
++    };
++    let raw = unsafe { rg_sampler_create(dev.raw, &d) };
++    if raw.is_null() {
++        return Err("gallium could not make a constexpr sampler's state".into());
++    }
++    Ok(Rc::new(SamplerCso { dev: dev.clone(), raw }))
++}
++
+ impl Drop for SamplerCso {
+     fn drop(&mut self) {
+         unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
+@@ -504,6 +584,8 @@ enum Source {
+     Image { slot: u32, level: u32 },
+     Sampler { slot: u32, key: SamplerKey },
+     Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
++    /// a texture slot with the shader's constexpr sampler
++    CombinedFixed { tex: u32, level: i32, cso: Rc<SamplerCso> },
+ }
+ 
+ impl Texture {
+@@ -532,7 +614,11 @@ impl Texture {
      fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
          let d = &self.0.desc;
          let s = self.level_size(level);
@@ -104,6 +151,50 @@ index 7a0234e..1634fee 100644
          if level >= d.mipmap_level_count.max(1) || slice >= slices {
              return Err(format!("level {level} / slice {slice} out of range").into());
          }
+@@ -637,7 +723,7 @@ impl ComputePipelineState {
+         if !plan.variant.is_empty() {
+             return Err("this binding shape needs a pipeline variant (not handled yet)".into());
+         }
+-        let (bindings, staged) = plan_bindings(&plan)?;
++        let (bindings, staged) = plan_bindings(&plan, &self.0.pipeline.layout, &self.0.dev)?;
+         let sources = staged.into_iter().map(|(_, src)| src).collect();
+         let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
+         self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
+@@ -680,7 +766,8 @@ impl ComputePipelineState {
+ }
+ 
+ /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
+-fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Source)>)> {
++fn plan_bindings(plan: &BindingPlan, layout: &metal2vulkan::pipeline::PipelineLayout, dev: &Rc<DeviceInner>)
++    -> Result<(Vec<rg_binding>, Vec<(Stage, Source)>)> {
+     let (mut bindings, mut sources) = (Vec::new(), Vec::new());
+         // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
+         // numbering, so a combined image sampler takes the same index in both), shader images
+@@ -734,6 +821,16 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+                         key: (*compare, *integer, *opaque_black, Some(view.format)),
+                     },
+                 ),
++                WriteSource::CombinedImageSampler {
++                    image: ImageSource::Texture { slot: ts, view, .. }, sampler: SamplerSource::Immutable, ..
++                } => {
++                    let desc = layout.sets.iter().find(|s| s.set == w.set)
++                        .and_then(|s| s.bindings.iter().find(|b| b.binding == w.binding))
++                        .and_then(|b| b.immutable_sampler.as_ref())
++                        .ok_or_else(not_yet)?;
++                    (RG_BIND_COMBINED, false, next(&mut tex),
++                     Source::CombinedFixed { tex: ts.index, level: level_of(view.level), cso: immutable_cso(dev, desc)? })
++                }
+                 _ => return Err(not_yet()),
+             };
+             bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
+@@ -1131,6 +1228,7 @@ fn apply_texture_binding(
+         let (view, smp) = match source {
+             Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
+             Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
++            Source::CombinedFixed { tex, level, cso } => (Some((texture(*tex)?, *level)), Some(cso.clone())),
+             Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
+             Source::Image { slot, level } => {
+                 let t = texture(*slot)?;
 diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
 index 5845dc0..f3257db 100644
 --- a/metal/src/nmb.rs
@@ -367,7 +458,7 @@ index 8aca506..ba5e57d 100644
  pub unsafe extern "C" fn nmb_blit_buffer_to_texture_options(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64, _a4: u64, _a5: *mut c_void, _a6: *mut c_void, _a7: u64, _a8: u64, _a9: *mut c_void, _a10: u64) -> bool {
      missing("nmb_blit_buffer_to_texture_options");
 diff --git a/metal/src/render.rs b/metal/src/render.rs
-index ab736c4..cda0f0d 100644
+index ab736c4..8fcd59a 100644
 --- a/metal/src/render.rs
 +++ b/metal/src/render.rs
 @@ -230,7 +230,10 @@ impl Device {
@@ -382,6 +473,15 @@ index ab736c4..cda0f0d 100644
          }
          let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
          Ok(RenderPipelineState(Rc::new(RenderInner {
+@@ -290,7 +293,7 @@ impl RenderPipelineState {
+         if !plan.variant.is_empty() {
+             return Err("this binding shape needs a render pipeline variant (not handled yet)".into());
+         }
+-        let (bindings, sources) = plan_bindings(&plan)?;
++        let (bindings, sources) = plan_bindings(&plan, &self.0.pipeline.layout, &self.0.dev)?;
+         let entry = Rc::new(RenderPlan { plan, bindings, sources, shaders: RefCell::new(HashMap::new()) });
+         self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
+         Ok(entry)
 @@ -684,6 +687,10 @@ impl RenderCommandEncoder<'_> {
      pub fn set_triangle_fill_lines(&mut self, lines: bool) {
          self.raster(2, lines as u32)
@@ -393,6 +493,17 @@ index ab736c4..cda0f0d 100644
      /// `setDepthClipMode:` (false: clip, true: clamp)
      pub fn set_depth_clamp(&mut self, clamp: bool) {
          self.raster(3, clamp as u32)
+@@ -958,6 +965,10 @@ impl RenderCommandEncoder<'_> {
+                 let c = sampler(*slot)?.cso(*key)?;
+                 unsafe { rg_set_sampler(dev, b.index, c.raw) };
+             }
++            Source::CombinedFixed { tex, level, cso } => unsafe {
++                rg_set_texture(dev, b.index, texture(*tex)?.0.raw, *level);
++                rg_set_sampler(dev, b.index, cso.raw);
++            },
+             Source::Combined { tex, level, smp, key } => {
+                 let c = sampler(*smp)?.cso(*key)?;
+                 unsafe {
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
 index 118a3cb..281379d 100644
 --- a/src/gallium/relish_gallium.c

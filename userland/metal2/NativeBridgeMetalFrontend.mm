@@ -302,6 +302,73 @@ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUIn
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
 }
+// 2026-12-15: a driver without YCbCr textures (relish-metal answers nmb_texture_new_on_surface with NULL): a two-plane
+// 8-bit 4:2:0 frame ('420v' video range, '420f' full range) is answered with an RGB texture of our own (BGRA8, the
+// frame's size) and two plain textures over the surface, its luma (R8) and chroma (RG8, half size). Every command buffer
+// that binds the RGB texture first sends, on the same queue, a pass that fills it from the planes (ycbcr.metal), so it
+// shows the frame the surface holds then. The matrix comes from the surface (601, 709, 2020; 601 when unnamed).
+#include "ycbcr_metallib.h"
+static std::atomic<uint64_t> gYCbCrPasses{0};
+static id<MTLRenderPipelineState> ycbcrPipeline(void) {
+ static std::mutex lock;static id<MTLRenderPipelineState> state;static bool failed;
+ std::lock_guard<std::mutex> guard(lock);
+ if(state || failed)return state;
+ NSError *error=nil;
+ dispatch_data_t data=dispatch_data_create(kYCbCrMetallib,kYCbCrMetallib_len,nullptr,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+ id<MTLLibrary> library=[(id<MTLDevice>)gDeviceObject newLibraryWithData:data error:&error];
+ MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
+ d.label=@"sweet YCbCr to RGB";
+ d.vertexFunction=[library newFunctionWithName:@"ycc_v"];d.fragmentFunction=[library newFunctionWithName:@"ycc_f"];
+ d.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+ state=d.vertexFunction && d.fragmentFunction?[(id<MTLDevice>)gDeviceObject newRenderPipelineStateWithDescriptor:d error:&error]:nil;
+ if(!state){failed=true;NBLOG(@"native-metal: YCbCr to RGB: no pipeline: %@",error);}
+ return state;
+}
+static NBTexture *convertedYCbCrTexture(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,size_t planes,
+                                        NSUInteger offset,NSUInteger row,uint64_t chroma,uint64_t chromaRow,uint32_t matrix) {
+ const OSType type=IOSurfaceGetPixelFormat(surface);
+ const bool full=type=='420f';
+ static std::atomic<uint32_t> said{0};
+ if(planes!=2 || plane!=0 || (type!='420v' && type!='420f') || !chroma || !chromaRow){
+  if(said++<8)NBLOG(@"native-metal: YCbCr surface '%c%c%c%c' plane %lu of %zu: no conversion for it",(char)(type>>24),(char)(type>>16),
+   (char)(type>>8),(char)type,(unsigned long)plane,planes);
+  return nil;
+ }
+ if(!ycbcrPipeline())return nil;
+ const NSUInteger w=IOSurfaceGetWidth(surface),h=IOSurfaceGetHeight(surface);
+ MTLTextureDescriptor *ld=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:NO];
+ ld.usage=MTLTextureUsageShaderRead;
+ MTLTextureDescriptor *cd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm width:(w+1)/2 height:(h+1)/2 mipmapped:NO];
+ cd.usage=MTLTextureUsageShaderRead;
+ NBTexture *luma=textureOnBuffer(buffer,ld,offset,row,true),*chromaTexture=textureOnBuffer(buffer,cd,(NSUInteger)chroma,(NSUInteger)chromaRow,true);
+ MTLTextureDescriptor *rd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+ rd.storageMode=MTLStorageModePrivate;rd.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
+ id<MTLTexture> rgb=[(id<MTLDevice>)gDeviceObject newTextureWithDescriptor:rd];
+ if(!luma || !chromaTexture || ![(id)rgb isKindOfClass:[NBTexture class]]){
+  if(said++<8)NBLOG(@"native-metal: YCbCr surface %#x: planes or RGB texture not made",IOSurfaceGetID(surface));
+  return nil;
+ }
+ luma.surface=(IOSurfaceRef)CFRetain(surface);chromaTexture.surface=(IOSurfaceRef)CFRetain(surface);
+ // v = (Y, Cb, Cr, 1) as sampled (0..1): range first, then the matrix (Kr, Kb per standard)
+ double kr=0.299,kb=0.114;
+ if(matrix==2){kr=0.2126;kb=0.0722;}else if(matrix==3){kr=0.2627;kb=0.0593;}else if(matrix==4){kr=0.212;kb=0.087;}
+ const double kg=1.0-kr-kb;
+ const double ys=full?1.0:255.0/219.0,yo=full?0.0:-16.0/219.0,cs=full?1.0:255.0/224.0,co=-128.0/255.0*cs;
+ // R = Y + 2(1-kr) Cr, G = Y - 2kb(1-kb)/kg Cb - 2kr(1-kr)/kg Cr, B = Y + 2(1-kb) Cb (Cb, Cr centred)
+ const double rcr=2*(1-kr),gcb=-2*kb*(1-kb)/kg,gcr=-2*kr*(1-kr)/kg,bcb=2*(1-kb);
+ float p[12]={
+  (float)ys,0.0f,(float)(rcr*cs),(float)(yo+rcr*co),
+  (float)ys,(float)(gcb*cs),(float)(gcr*cs),(float)(yo+(gcb+gcr)*co),
+  (float)ys,(float)(bcb*cs),0.0f,(float)(yo+bcb*co)};
+ objc_setAssociatedObject(rgb,"yccLuma",luma,OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(rgb,"yccChroma",chromaTexture,OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(rgb,"yccParams",[NSData dataWithBytes:p length:sizeof p],OBJC_ASSOCIATION_RETAIN);
+ static std::atomic<uint32_t> made{0};
+ if(made++<3)NBLOG(@"native-metal: YCbCr surface %#x '%c%c%c%c' %lux%lu (matrix %u): RGB texture of ours, converted per command buffer",
+  IOSurfaceGetID(surface),(char)(type>>24),(char)(type>>16),(char)(type>>8),(char)type,(unsigned long)w,(unsigned long)h,matrix);
+ (void)d;
+ return (NBTexture *)rgb;
+}
 // guacamole: the two-plane YCbCr formats (500-545: YCBCR8_420_2P and kin), which QuartzCore asks over plane 0 of a decoded '420v'
 // frame and which the runtime makes only with the surface's facts (OSType, size, chroma plane, kIOSurfaceYCbCrMatrix): video was black
 static NBTexture *surfaceYCbCrTexture(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,size_t planes,
@@ -319,7 +386,10 @@ static NBTexture *surfaceYCbCrTexture(NBBuffer *buffer,MTLTextureDescriptor *d,I
  if(m)CFRelease(m);
  NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,planes>0,IOSurfaceGetPixelFormat(surface),plane,
   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chroma,chromaRow,matrix);
- if(!handle){NBLOG(@"native-metal: YCbCr texture over surface refused: %@",lastError());return nil;}
+ if(!handle){
+  if(NBTexture *converted=convertedYCbCrTexture(buffer,d,surface,plane,planes,offset,row,chroma,chromaRow,matrix))return converted;
+  NBLOG(@"native-metal: YCbCr texture over surface refused: %@",lastError());return nil;
+ }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
 }
@@ -732,6 +802,35 @@ static void dumpHangSource(NSString *tag) {
 - (void)refuse:(NSString *)what;
 - (void)usedPipeline:(id)state;
 @end
+// 2026-12-15 (convertedYCbCrTexture): fill the RGB texture from its surface's planes with a command buffer of its own,
+// committed on the same queue before `cb` (which is still being encoded), once per command buffer that binds it.
+static void convertYCbCrBefore(NBCommandBuffer *cb,NBTexture *rgb) {
+ if(!cb || cb.committed)return;
+ NSMutableSet *done=objc_getAssociatedObject(cb,"yccDone");
+ if(!done){done=[NSMutableSet set];objc_setAssociatedObject(cb,"yccDone",done,OBJC_ASSOCIATION_RETAIN);}
+ NSValue *key=[NSValue valueWithNonretainedObject:rgb];
+ if([done containsObject:key])return;
+ [done addObject:key];
+ id<MTLRenderPipelineState> state=ycbcrPipeline();
+ id<MTLTexture> luma=objc_getAssociatedObject(rgb,"yccLuma"),chroma=objc_getAssociatedObject(rgb,"yccChroma");
+ NSData *params=objc_getAssociatedObject(rgb,"yccParams");
+ id<MTLCommandBuffer> pass=[(id<MTLCommandQueue>)cb.queue commandBuffer];
+ if(!state || !luma || !chroma || !params || !pass)return;
+ MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+ rp.colorAttachments[0].texture=(id<MTLTexture>)rgb;rp.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+ rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+ id<MTLRenderCommandEncoder> e=[pass renderCommandEncoderWithDescriptor:rp];
+ if(!e)return;
+ [e setRenderPipelineState:state];
+ [e setFragmentTexture:luma atIndex:0];[e setFragmentTexture:chroma atIndex:1];
+ [e setFragmentBytes:params.bytes length:params.length atIndex:0];
+ [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+ [e endEncoding];
+ [pass commit];
+ const uint64_t n=++gYCbCrPasses;
+ if(n<=3 || n%600==0)NBLOG(@"native-metal: YCbCr to RGB pass %llu (%lux%lu)",(unsigned long long)n,(unsigned long)rgb.descriptor.width,
+  (unsigned long)rgb.descriptor.height);
+}
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -772,6 +871,7 @@ static void waitForResource(id resource) {
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+ if(texture && objc_getAssociatedObject(texture,"yccLuma"))convertYCbCrBefore(_commandBuffer,(NBTexture *)texture);
  if(texture)[_commandBuffer.resourceOwners addObject:texture];
  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];

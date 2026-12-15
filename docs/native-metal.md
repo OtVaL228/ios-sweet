@@ -110,6 +110,21 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   telemetry's mean commit to complete since launch 21 ms (17-19 ms with sysmem; it includes queueing);
   user: smoother.
 
+- 2026-12-15, system-wide relish-metal, step 1 (IOSurfaces). Plain surface textures already go through
+  nmb_texture_new_on_buffer, which relish-metal makes (mtltest surface 3072/3072 on both drivers, 132 us a command buffer
+  against 707 on the bridge). Video is the gap: QuartzCore samples a decoded '420v'/'420f' frame as one
+  MTLPixelFormatYCBCR8_420_2P (500) texture, which relish-metal does not make. The frontend now answers it itself when
+  the driver refuses (convertedYCbCrTexture): an RGB texture of its own (BGRA8, private) plus R8 luma and RG8 chroma
+  textures over the surface; every command buffer that binds the RGB texture first sends, on its queue, one pass
+  (ycbcr.metal, precompiled into ycbcr_metallib.h) that fills it from the planes, so in-place changes of the frame show
+  in the next command buffer. Range from the OSType, matrix from IOSurfaceYCbCrMatrix (601 when unnamed). That pass,
+  like many shaders, uses a constexpr sampler, which relish-metal refused ("sampler: Immutable ... not handled yet"):
+  plan_bindings now makes a gallium sampler state from the layout binding's immutable sampler (Source::CombinedFixed;
+  relish-sweet.patch). Test: userland/metal2/test/ycctest (a '420v' surface, red then blue written in place): same pixels
+  on both drivers (233,0,2 and 3,0,245; BT.601 because our IOSurface keeps no matrix value), PASS. relish-metalbench and
+  mtltest still PASS, Minecraft unchanged. Next: apps one by one on relish-metal (Telegram, WebKit), then backboardd with
+  a fallback to the bridge.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
