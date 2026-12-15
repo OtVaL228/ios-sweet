@@ -146,9 +146,14 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   path_cubic accumulates coverage into an R32Float attachment 2 (instanced strips, blend one + one), path_blit reads
   it by framebuffer fetch. userland/metal2/test/fbtest2 reproduces it: the accumulation alone is right (1.0), the
   fetch of attachment 2 reads 0 on relish-metal (RGBA8 too, and with the function writing attachment 2 too); the
-  plan's color index (2) reaches the lowering. Next: freedreno's framebuffer reads of an attachment other than 0
-  (fd6 fb_read_patches / ir3 bindless fb read slot). WebKit stays on the bridge until then (relish-metal-clients:
-  minecraftpe).
+  plan's color index (2) reaches the lowering.
+- 2026-12-16: fixed. (1) A fetching draw did not see what an earlier draw that did not fetch had written: relish
+  now issues gallium's texture_barrier(PIPE_TEXTURE_BARRIER_FRAMEBUFFER) before each draw of a fragment shader that
+  reads the framebuffer (rg_shader.fbfetch). (2) Mesa patch 0019: fd6's sysmem fb-read patching returned at the
+  first hole in the color attachments (attachments 0 and 2), leaving the later descriptors zero; it now skips the
+  hole (and the GMEM one too). fbtest2: PASS in all three forms; fbtest, ycctest, mtltest, relish-metalbench PASS.
+  WebKit back on relish-metal: Google's logo, icons and image grid right, apple.com's buttons and icons right
+  (user: "уже лучше"); apple.com's large iPhone picture shows only its lower edges, no refusal logged.
 
 ## Licences
 

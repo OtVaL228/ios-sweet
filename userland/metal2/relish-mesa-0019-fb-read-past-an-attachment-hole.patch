@@ -1,0 +1,25 @@
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -399,6 +399,8 @@
+       int buf = patch->val;
+       struct pipe_surface *psurf = &pfb->cbufs[buf];
+       struct pipe_resource *prsc = psurf->texture;
++      if (!prsc)
++         continue;   /* ios-sweet 0019: a hole in the color attachments */
+       struct fd_resource *rsc = fd_resource(prsc);
+       enum pipe_format format = psurf->format;
+ 
+@@ -490,8 +492,11 @@
+       int buf = patch->val;
+ 
+       struct pipe_surface *psurf = &pfb->cbufs[buf];
++      /* ios-sweet (relish-metal, 0019): a hole in the color attachments (WebKit's path_blit: attachments 0 and 2)
++       * ended the loop, so the later attachments' fb-read descriptors stayed zero and their reads gave 0
++       * (userland/metal2/test/fbtest2) */
+       if (!psurf->texture)
+-         return;
++         continue;
+ 
+       struct pipe_resource *prsc = psurf->texture;
+       struct fd_resource *rsc = fd_resource(prsc);
