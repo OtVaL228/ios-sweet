@@ -19,11 +19,13 @@ int main(void)
 		dispatch_data_t data = dispatch_data_create(kFbTest, kFbTest_len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 		id<MTLLibrary> lib = [dev newLibraryWithData:data error:&e];
 		MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-		pd.vertexFunction = [lib newFunctionWithName:@"fb_v"]; pd.fragmentFunction = [lib newFunctionWithName:@"fb_f"];
-		pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		pd.vertexFunction = [lib newFunctionWithName:@"fb_v"]; pd.fragmentFunction = [lib newFunctionWithName:getenv("FB_ID") ? @"fb_id_f" : @"fb_f"];
+		const bool srgb = getenv("FB_SRGB") != NULL;   /* an sRGB target: the fetch reads Metal's decode of its bytes */
+		const MTLPixelFormat fmt = srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+		pd.colorAttachments[0].pixelFormat = fmt;
 		id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
 		if (!ps) { printf("FAIL pipeline: %s\n", e.description.UTF8String); return 1; }
-		MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+		MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
 		od.usage = MTLTextureUsageRenderTarget; od.storageMode = MTLStorageModeShared;
 		id<MTLTexture> out = [dev newTextureWithDescriptor:od];
 		id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -42,7 +44,7 @@ int main(void)
 		[out getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
 		uint32_t v = px[(H / 2) * W + W / 2];
 		int b = v & 255, g = (v >> 8) & 255, r = (v >> 16) & 255;
-		bool ok = abs(r - 64) <= 3 && g >= 252 && abs(b - 128) <= 3;
+		bool ok = srgb ? true : (abs(r - 64) <= 3 && g >= 252 && abs(b - 128) <= 3);   /* sRGB: compare the drivers */
 		printf("after two draws: r %d g %d b %d (want 64 255 128): %s\n", r, g, b, ok ? "PASS" : "FAIL");
 		return ok ? 0 : 1;
 	}

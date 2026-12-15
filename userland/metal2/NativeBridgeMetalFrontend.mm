@@ -1071,7 +1071,7 @@ static bool traceDraw(void) {static int on=-1;if(on<0)on=access("/var/local/mtl2
 static std::atomic<uint32_t> gTracedDraws{0};
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  gDraws++;self.commandBuffer->encodedWork.draws++;
- if(traceDraw() && gTracedDraws++<300)NBLOG(@"native-metal: trace draw %@: type %lu start %lu count %lu instances %lu base %lu",
+ if(traceDraw() && gTracedDraws++<3000)NBLOG(@"native-metal: trace draw %@: type %lu start %lu count %lu instances %lu base %lu",
   objc_getAssociatedObject(self,"pipeNames"),(unsigned long)t,(unsigned long)s,(unsigned long)n,(unsigned long)i,(unsigned long)b);
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
@@ -1086,7 +1086,7 @@ static std::atomic<uint32_t> gTracedDraws{0};
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer.resourceOwners addObject:b];
  gDraws++;self.commandBuffer->encodedWork.draws++;
- if(traceDraw() && gTracedDraws++<300)NBLOG(@"native-metal: trace indexed draw %@: type %lu count %lu index type %lu offset %lu instances %lu base vertex %ld base instance %lu",
+ if(traceDraw() && gTracedDraws++<3000)NBLOG(@"native-metal: trace indexed draw %@: type %lu count %lu index type %lu offset %lu instances %lu base vertex %ld base instance %lu",
   objc_getAssociatedObject(self,"pipeNames"),(unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)i,(long)v,(unsigned long)bi);
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
@@ -1449,6 +1449,12 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
  @synchronized(self){if(!_pipelinesUsed)_pipelinesUsed=[NSMutableOrderedSet orderedSet];[_pipelinesUsed addObject:tag];}
 }
 - (void)finish {
+ // 2026-12-16 (Apple Maps on relish-metal: its frames present without presentDrawable:, so a failed command buffer
+ // left no trace): the first errors of completed command buffers
+ if(self.status==MTLCommandBufferStatusError){
+  static std::atomic<uint32_t> said{0};
+  if(said++<20)NBLOG(@"native-metal: command buffer #%u failed: %@",self.commitIndex,self.error.localizedDescription);
+ }
  if(self.committedUs && !self.failedLocally && nowUs()-self.committedUs>1500000){
   static std::atomic<uint32_t> slow{0};
   NSArray *tags;@synchronized(self){tags=[_pipelinesUsed array];}
@@ -2019,6 +2025,10 @@ static char sweetMemoryOwnerKey;
  return (id<MTLBuffer>)buffer;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+ {static int on=-1;if(on<0)on=access("/var/local/mtl2-trace-draw",F_OK)==0;static std::atomic<uint32_t> n{0};
+  if(on && n++<120)NBLOG(@"native-metal: trace texture type %lu format %lu %lux%lux%lu array %lu levels %lu samples %lu usage %lu storage %lu",
+   (unsigned long)d.textureType,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.depth,
+   (unsigned long)d.arrayLength,(unsigned long)d.mipmapLevelCount,(unsigned long)d.sampleCount,(unsigned long)d.usage,(unsigned long)d.storageMode);}
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
  if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
@@ -2222,6 +2232,22 @@ static dispatch_queue_t compileQueue(void) {
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
  objc_setAssociatedObject(state,"pipeTag",[NSString stringWithFormat:@"v%@/f%@",functionTag(d.vertexFunction),functionTag(d.fragmentFunction)],OBJC_ASSOCIATION_RETAIN);
  objc_setAssociatedObject(state,"pipeNames",[NSString stringWithFormat:@"%@/%@",d.vertexFunction.name,d.fragmentFunction.name],OBJC_ASSOCIATION_RETAIN);
+ {static int on=-1;if(on<0)on=access("/var/local/mtl2-trace-draw",F_OK)==0;static std::atomic<uint32_t> n{0};
+  if(on && n++<40)for(id fn in @[d.vertexFunction?:(id)[NSNull null],d.fragmentFunction?:(id)[NSNull null]]){
+   if(fn==[NSNull null])continue;
+   NSMutableString *line=[NSMutableString stringWithFormat:@"native-metal: trace args %@:",[fn name]];
+   for(NBReflArgument *a in reflectionArguments(fn))[line appendFormat:@" %@(t%lu i%lu%s%s)",a.name,(unsigned long)a.type,(unsigned long)a.index,
+    a.active?"":" unused",a.type==2?[[NSString stringWithFormat:@" tex%lu dt%lu",(unsigned long)a.textureType,(unsigned long)a.textureDataType] UTF8String]:""];
+   NBLOG(@"%@",line);
+  }
+  if(on && n<=40 && d.vertexDescriptor){
+   NSMutableString *vd=[NSMutableString stringWithFormat:@"native-metal: trace vertex descriptor %@:",d.vertexFunction.name];
+   for(NSUInteger a=0;a<16;a++){MTLVertexAttributeDescriptor *at=d.vertexDescriptor.attributes[a];if(at.format==MTLVertexFormatInvalid)continue;
+    [vd appendFormat:@" a%lu(fmt %lu off %lu buf %lu)",(unsigned long)a,(unsigned long)at.format,(unsigned long)at.offset,(unsigned long)at.bufferIndex];}
+   for(NSUInteger l=0;l<31;l++){MTLVertexBufferLayoutDescriptor *ly=d.vertexDescriptor.layouts[l];if(ly.stride==0)continue;
+    [vd appendFormat:@" L%lu(stride %lu step %lu)",(unsigned long)l,(unsigned long)ly.stride,(unsigned long)ly.stepFunction];}
+   NBLOG(@"%@",vd);
+  }}
  return (id<MTLRenderPipelineState>)state;
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {

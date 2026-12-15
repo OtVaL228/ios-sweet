@@ -164,6 +164,20 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   started with what the tile before left, and the sysmem ones with the last frame's depth. relish-metal now clears a
   depth or stencil attachment, and a multisampled color one, loaded DontCare (free in GMEM). User: the map draws
   (roads, blocks, areas), no refusal logged for the running process.
+- Same day, later: the map was light and had no labels while the bridge showed Maps' dark style with labels and
+  POIs. The frontend now logs failed command buffers (Maps presents its drawables itself, so a failed command buffer
+  left no trace): every one failed on relish-metal, in turn "ColorWriteTable (not handled yet)" (metal2vulkan's sRGB
+  color table that a fragment function writing an sRGB attachment reads: relish-metal binds
+  metal2vulkan::bind::color_write_table()'s bytes inline, uniform or storage as the write says), SamplerAnisotropy
+  (profile: the feature, maxSamplerAnisotropy 16) and R32_SFLOAT SampledImageFilterLinear (profile: linear filtering
+  for every non-integer sampled format, as Turnip on the a640). Also: a pixel-coordinate sampler was made unnormalized
+  in gallium although metal2vulkan lowers pixel coordinates in the shader (vttest: texel 1 read as 0); relish's stubs
+  now log their calls in /var/local/relish-metal.log. Tests added (userland/metal2/test): fctest (vector function
+  constants, by index and name, also into an sRGB target), vttest (texture reads in the vertex stage), mbtest (16
+  constant buffers: refused on relish-metal, its profile allows 12; cube in the vertex stage), fbtest FB_SRGB/FB_ID.
+  User: dark style, colors, labels and POIs as on the bridge. Left: the water's edge glow comes out dark; fbtest
+  FB_ID=1 FB_SRGB=1 shows a framebuffer fetch of an sRGB target reading 0 on relish-metal (137 0 188 on the bridge),
+  with or without the fetch view made linear.
 
 ## Licences
 
