@@ -153,7 +153,9 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   first hole in the color attachments (attachments 0 and 2), leaving the later descriptors zero; it now skips the
   hole (and the GMEM one too). fbtest2: PASS in all three forms; fbtest, ycctest, mtltest, relish-metalbench PASS.
   WebKit back on relish-metal: Google's logo, icons and image grid right, apple.com's buttons and icons right
-  (user: "уже лучше"); apple.com's large iPhone picture shows only its lower edges, no refusal logged.
+  (user: "уже лучше"); apple.com's large iPhone picture first showed only its lower edges and loaded after a scroll
+  (the page's own lazy loading). Safari stays on relish-metal (relish-metal-clients: minecraftpe,
+  com.apple.WebKit.GPU, com.apple.WebKit.WebContent).
 
 ## Licences
 
