@@ -1,8 +1,16 @@
 diff --git a/metal/src/ffi.rs b/metal/src/ffi.rs
-index f993668..d358eda 100644
+index f993668..4e62042 100644
 --- a/metal/src/ffi.rs
 +++ b/metal/src/ffi.rs
-@@ -316,6 +316,7 @@ extern "C" {
+@@ -40,6 +40,7 @@ pub const RG_BIND_TEXTURE: u32 = 1;
+ pub const RG_BIND_SAMPLER: u32 = 2;
+ pub const RG_BIND_IMAGE: u32 = 3;
+ pub const RG_BIND_COMBINED: u32 = 4;
++pub const RG_BIND_ATTACHMENT: u32 = 5;
+ 
+ pub const RG_STAGE_VS: u32 = 1;
+ pub const RG_STAGE_FS: u32 = 2;
+@@ -316,6 +317,7 @@ extern "C" {
      );
      pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
      pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
@@ -11,10 +19,10 @@ index f993668..d358eda 100644
      pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
      pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..2733d8a 100644
+index 7a0234e..85a6af9 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
-@@ -68,6 +68,16 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
+@@ -68,6 +68,33 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
          let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
          p.optimal_tiling |= f;
      }
@@ -28,10 +36,27 @@ index 7a0234e..2733d8a 100644
 +        let p = d.formats.formats.entry(vk::Format::from_raw(raw)).or_insert_with(FormatProperties::default);
 +        p.buffer |= vk::FormatFeatureFlags2::VERTEX_BUFFER;
 +    }
++    // ios-sweet (2026-12-15, Safari's WebContent): what the a6xx does beyond the Vulkan 1.2 floor and relish-metal's
++    // gallium path already does, as Turnip reports it: every non-integer color-renderable format blends (tu_formats.cc;
++    // WebKit's path_rect pipelines blend into R32_SFLOAT), each attachment blends its own way (relish_gallium.c sets
++    // pipe_blend_state.independent_blend_enable; WebKit's fixed_frag_* and buffer_image_blit_* need it), and depth
++    // clamps (setDepthClipMode, the rasterizer's depth clamp).
++    for (fmt, p) in d.formats.formats.iter_mut() {
++        let name = format!("{fmt:?}");
++        if p.optimal_tiling.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT) && !name.contains("INT") {
++            p.optimal_tiling |= vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND;
++        }
++    }
++    d.features.insert(metal2vulkan::device::VkFeature::IndependentBlend);
++    d.features.insert(metal2vulkan::device::VkFeature::DepthClamp);
++    // framebuffer fetch as input attachments read in raster order (lower_subpass_load; fd6 orders fb reads itself:
++    // caps fbfetch_coherent)
++    d.features.insert(metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess);
++    d.extensions.insert(metal2vulkan::device::VkExtension::ExtRasterizationOrderAttachmentAccess);
      // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
      let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
      for p in d.formats.formats.values_mut() {
-@@ -231,6 +241,7 @@ impl Texture {
+@@ -231,6 +258,7 @@ impl Texture {
                  TextureType::D2Array => mtl::TextureType::Type2DArray,
                  TextureType::D3 => mtl::TextureType::Type3D,
                  TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
@@ -39,7 +64,7 @@ index 7a0234e..2733d8a 100644
              },
              mtl::PixelFormat::try_from(desc.pixel_format)?,
          );
-@@ -252,6 +263,42 @@ impl Library {
+@@ -252,6 +280,42 @@ impl Library {
      pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
          self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
      }
@@ -82,7 +107,7 @@ index 7a0234e..2733d8a 100644
      /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
      pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
          let mut d = FunctionDescriptor::new(self.inner.function(name)?);
-@@ -339,6 +386,8 @@ pub enum TextureType {
+@@ -339,6 +403,8 @@ pub enum TextureType {
      D2Array = 1,
      D3 = 2,
      D2Multisample = 3,
@@ -91,7 +116,7 @@ index 7a0234e..2733d8a 100644
  }
  
  /// MTLTextureUsage bits
-@@ -449,6 +498,37 @@ struct SamplerCso {
+@@ -449,6 +515,37 @@ struct SamplerCso {
      raw: *mut rg_sampler,
  }
  
@@ -129,16 +154,18 @@ index 7a0234e..2733d8a 100644
  impl Drop for SamplerCso {
      fn drop(&mut self) {
          unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
-@@ -504,6 +584,8 @@ enum Source {
+@@ -504,6 +601,10 @@ enum Source {
      Image { slot: u32, level: u32 },
      Sampler { slot: u32, key: SamplerKey },
      Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
 +    /// a texture slot with the shader's constexpr sampler
 +    CombinedFixed { tex: u32, level: i32, cso: Rc<SamplerCso> },
++    /// framebuffer fetch's input attachment: nothing to bind (rg_binding RG_BIND_ATTACHMENT names its color)
++    Attachment,
  }
  
  impl Texture {
-@@ -532,7 +614,11 @@ impl Texture {
+@@ -532,7 +633,11 @@ impl Texture {
      fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
          let d = &self.0.desc;
          let s = self.level_size(level);
@@ -151,7 +178,7 @@ index 7a0234e..2733d8a 100644
          if level >= d.mipmap_level_count.max(1) || slice >= slices {
              return Err(format!("level {level} / slice {slice} out of range").into());
          }
-@@ -637,7 +723,7 @@ impl ComputePipelineState {
+@@ -637,7 +742,7 @@ impl ComputePipelineState {
          if !plan.variant.is_empty() {
              return Err("this binding shape needs a pipeline variant (not handled yet)".into());
          }
@@ -160,7 +187,7 @@ index 7a0234e..2733d8a 100644
          let sources = staged.into_iter().map(|(_, src)| src).collect();
          let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
-@@ -680,7 +766,8 @@ impl ComputePipelineState {
+@@ -680,7 +785,8 @@ impl ComputePipelineState {
  }
  
  /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
@@ -170,7 +197,54 @@ index 7a0234e..2733d8a 100644
      let (mut bindings, mut sources) = (Vec::new(), Vec::new());
          // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
          // numbering, so a combined image sampler takes the same index in both), shader images
-@@ -734,6 +821,16 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -690,8 +796,31 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+             *n - 1
+         };
+         let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
++        // ios-sweet (2026-12-15, WebKit's A8Unorm coverage masks: R8_UNORM viewed (0, 0, 0, r), relish-metal sampled
++        // (r, 0, 0, 1) and the shapes came out cut): the view's component mapping rides in the level word,
++        // bit 30 set, swizzle nibbles (Vulkan's raw values) in bits 8..23, level + 1 in bits 0..7 (0: every level).
++        let view_of = |view: &metal2vulkan::bind::ImageViewDesc| -> i32 {
++            let c = view.components;
++            let raw = [c.r.as_raw(), c.g.as_raw(), c.b.as_raw(), c.a.as_raw()];
++            // only A8Unorm's emulation (zero, zero, zero, r over R8): other mappings describe metal2vulkan's own
++            // representation of a format (BGRA as RGBA swizzled), which relish-metal's resources already hold
++            // (mtltest's surface and ycctest read swapped channels when every mapping was applied)
++            if raw != [1, 1, 1, 3] {
++                return level_of(view.level);
++            }
++            let swz = raw.iter().enumerate().fold(0u32, |acc, (i, &v)| acc | ((v as u32 & 0xf) << (4 * i)));
++            let lvl = view.level.map(|l| l + 1).unwrap_or(0) & 0xff;
++            ((1u32 << 30) | (swz << 8) | lvl) as i32
++        };
+         for w in &plan.descriptors {
+             let not_yet = || -> Error { format!("set {} binding {}: {:?} (not handled yet)", w.set, w.binding, w.source).into() };
++            // ios-sweet: framebuffer fetch's input attachment is read as the fragment output (relish_gallium.c
++            // lower_subpass_load): nothing to bind
++            if let WriteSource::Attachment { color_index } = w.source {
++                bindings.push(rg_binding { set: w.set, binding: w.binding, index: color_index, uniform: false, kind: RG_BIND_ATTACHMENT });
++                sources.push((Stage::Fragment, Source::Attachment));
++                continue;
++            }
+             let stage = match &w.source {
+                 WriteSource::Buffer { slot, .. }
+                 | WriteSource::InlineBytes { slot, .. }
+@@ -711,7 +840,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+                     (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
+                 }
+                 WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
+-                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Texture { slot: slot.index, level: level_of(view.level) })
++                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Texture { slot: slot.index, level: view_of(view) })
+                 }
+                 WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
+                     RG_BIND_SAMPLER,
+@@ -729,11 +858,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+                     next(&mut tex),
+                     Source::Combined {
+                         tex: ts.index,
+-                        level: level_of(view.level),
++                        level: view_of(view),
+                         smp: ss.index,
                          key: (*compare, *integer, *opaque_black, Some(view.format)),
                      },
                  ),
@@ -182,21 +256,22 @@ index 7a0234e..2733d8a 100644
 +                        .and_then(|b| b.immutable_sampler.as_ref())
 +                        .ok_or_else(not_yet)?;
 +                    (RG_BIND_COMBINED, false, next(&mut tex),
-+                     Source::CombinedFixed { tex: ts.index, level: level_of(view.level), cso: immutable_cso(dev, desc)? })
++                     Source::CombinedFixed { tex: ts.index, level: view_of(view), cso: immutable_cso(dev, desc)? })
 +                }
                  _ => return Err(not_yet()),
              };
              bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-@@ -1131,6 +1228,7 @@ fn apply_texture_binding(
+@@ -1131,6 +1270,8 @@ fn apply_texture_binding(
          let (view, smp) = match source {
              Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
              Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
 +            Source::CombinedFixed { tex, level, cso } => (Some((texture(*tex)?, *level)), Some(cso.clone())),
++            Source::Attachment => return Ok(()),
              Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
              Source::Image { slot, level } => {
                  let t = texture(*slot)?;
 diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
-index 5845dc0..8351a61 100644
+index 5845dc0..52a97d9 100644
 --- a/metal/src/nmb.rs
 +++ b/metal/src/nmb.rs
 @@ -206,6 +206,8 @@ enum RenderCmd {
@@ -359,22 +434,34 @@ index 5845dc0..8351a61 100644
                  keep.push(Recorded::Blit(cmds));
              }
          }
-@@ -1778,16 +1865,53 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
+@@ -1778,16 +1865,65 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
      })
  }
  
 -/// Only no bias yet.
++/// ios-sweet (2026-12-15, Safari's WebContent): setPurgeableState:. relish-metal never discards memory, so every
++/// resource stays non-volatile: the answer (the state before) is NonVolatile (2), whatever is asked.
+ #[no_mangle]
+-pub unsafe extern "C" fn nmb_render_set_depth_bias(_e: *mut NmbEncoder, bias: f32, slope_scale: f32, _clamp: f32) -> bool {
+-    if bias != 0.0 || slope_scale != 0.0 {
+-        set_error("depth bias is not supported yet");
+-        return false;
++pub unsafe extern "C" fn nmb_buffer_set_purgeable_state(_b: *const NmbBuffer, _state: u64) -> u64 {
++    2
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn nmb_texture_set_purgeable_state(_t: *const NmbTexture, _state: u64) -> u64 {
++    2
++}
++
 +/// ios-sweet (2026-12-15, Apple Maps): MTLFence. relish-metal replays every encoder of a device in commit order on one
 +/// gallium context, and freedreno orders a resource's writes before its reads itself, so what a fence orders (one
 +/// encoder's untracked writes before another's reads, in one queue) already holds: a fence is an object with nothing
 +/// to do. The stubs answered NULL, Maps got a nil fence and every command buffer that used one was refused.
 +pub struct NmbFence(u8);
 +
- #[no_mangle]
--pub unsafe extern "C" fn nmb_render_set_depth_bias(_e: *mut NmbEncoder, bias: f32, slope_scale: f32, _clamp: f32) -> bool {
--    if bias != 0.0 || slope_scale != 0.0 {
--        set_error("depth bias is not supported yet");
--        return false;
++#[no_mangle]
 +pub unsafe extern "C" fn nmb_fence_new(_d: *mut NmbDevice) -> *mut NmbFence {
 +    Box::into_raw(Box::new(NmbFence(0)))
 +}
@@ -388,14 +475,14 @@ index 5845dc0..8351a61 100644
 +
 +#[no_mangle]
 +pub unsafe extern "C" fn nmb_encoder_update_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
-     true
- }
- 
-+#[no_mangle]
-+pub unsafe extern "C" fn nmb_encoder_wait_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
 +    true
 +}
 +
++#[no_mangle]
++pub unsafe extern "C" fn nmb_encoder_wait_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
+     true
+ }
+ 
 +/// ios-sweet (2026-12-15, Apple Maps): `setDepthClipMode:` (0 clip, 1 clamp), recorded, replayed as the rasterizer's
 +/// depth clamp.
 +#[no_mangle]
@@ -418,7 +505,7 @@ index 5845dc0..8351a61 100644
  /// The store actions: gallium always stores what a pass drew.
  #[no_mangle]
  pub unsafe extern "C" fn nmb_render_set_color_store_action(_e: *mut NmbEncoder, _action: u64, _index: u32) -> bool {
-@@ -1921,6 +2045,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
+@@ -1921,6 +2057,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
      })
  }
  
@@ -456,10 +543,29 @@ index 5845dc0..8351a61 100644
  
  /// The frontend's command buffers name what they keep alive until completion; recorded commands already hold every
 diff --git a/metal/src/nmb_stubs.rs b/metal/src/nmb_stubs.rs
-index 8aca506..9187acc 100644
+index 8aca506..1f7e4f4 100644
 --- a/metal/src/nmb_stubs.rs
 +++ b/metal/src/nmb_stubs.rs
-@@ -361,18 +361,6 @@ pub unsafe extern "C" fn nmb_function_constant_at(_a0: *mut c_void, _a1: u32, _a
+@@ -295,18 +295,6 @@ pub unsafe extern "C" fn nmb_texture_new_view(_a0: *mut c_void, _a1: u64, _a2: u
+     std::ptr::null_mut()
+ }
+ 
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_texture_set_purgeable_state(_a0: *mut c_void, _a1: u64) -> u64 {
+-    missing("nmb_texture_set_purgeable_state");
+-    0
+-}
+-
+-#[no_mangle]
+-pub unsafe extern "C" fn nmb_buffer_set_purgeable_state(_a0: *mut c_void, _a1: u64) -> u64 {
+-    missing("nmb_buffer_set_purgeable_state");
+-    0
+-}
+-
+ #[no_mangle]
+ pub unsafe extern "C" fn nmb_device_current_allocated_size(_a0: *mut c_void) -> u64 {
+     missing("nmb_device_current_allocated_size");
+@@ -361,18 +349,6 @@ pub unsafe extern "C" fn nmb_function_constant_at(_a0: *mut c_void, _a1: u32, _a
      false
  }
  
@@ -478,7 +584,7 @@ index 8aca506..9187acc 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_function_new_zero_constants(_a0: *mut c_void, _a1: *mut c_void) -> *mut c_void {
      missing("nmb_function_new_zero_constants");
-@@ -485,29 +473,6 @@ pub unsafe extern "C" fn nmb_command_buffer_wait_event(_a0: *mut c_void, _a1: *m
+@@ -485,29 +461,6 @@ pub unsafe extern "C" fn nmb_command_buffer_wait_event(_a0: *mut c_void, _a1: *m
      false
  }
  
@@ -508,7 +614,7 @@ index 8aca506..9187acc 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_encoder_use_resource(_a0: *mut c_void, _a1: *mut c_void, _a2: *mut c_void, _a3: u64, _a4: u64) -> bool {
      missing("nmb_encoder_use_resource");
-@@ -585,12 +550,6 @@ pub unsafe extern "C" fn nmb_render_set_visibility_mode(_a0: *mut c_void, _a1: u
+@@ -585,12 +538,6 @@ pub unsafe extern "C" fn nmb_render_set_visibility_mode(_a0: *mut c_void, _a1: u
      false
  }
  
@@ -521,7 +627,7 @@ index 8aca506..9187acc 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_render_set_tessellation_factor_buffer(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64) -> bool {
      missing("nmb_render_set_tessellation_factor_buffer");
-@@ -609,18 +568,6 @@ pub unsafe extern "C" fn nmb_render_draw_patches(_a0: *mut c_void, _a1: u32, _a2
+@@ -609,18 +556,6 @@ pub unsafe extern "C" fn nmb_render_draw_patches(_a0: *mut c_void, _a1: u32, _a2
      false
  }
  
@@ -541,7 +647,7 @@ index 8aca506..9187acc 100644
  pub unsafe extern "C" fn nmb_blit_buffer_to_texture_options(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: u64, _a4: u64, _a5: *mut c_void, _a6: *mut c_void, _a7: u64, _a8: u64, _a9: *mut c_void, _a10: u64) -> bool {
      missing("nmb_blit_buffer_to_texture_options");
 diff --git a/metal/src/render.rs b/metal/src/render.rs
-index ab736c4..8fcd59a 100644
+index ab736c4..a705fe6 100644
 --- a/metal/src/render.rs
 +++ b/metal/src/render.rs
 @@ -230,7 +230,10 @@ impl Device {
@@ -576,10 +682,11 @@ index ab736c4..8fcd59a 100644
      /// `setDepthClipMode:` (false: clip, true: clamp)
      pub fn set_depth_clamp(&mut self, clamp: bool) {
          self.raster(3, clamp as u32)
-@@ -958,6 +965,10 @@ impl RenderCommandEncoder<'_> {
+@@ -958,6 +965,11 @@ impl RenderCommandEncoder<'_> {
                  let c = sampler(*slot)?.cso(*key)?;
                  unsafe { rg_set_sampler(dev, b.index, c.raw) };
              }
++            Source::Attachment => {}
 +            Source::CombinedFixed { tex, level, cso } => unsafe {
 +                rg_set_texture(dev, b.index, texture(*tex)?.0.raw, *level);
 +                rg_set_sampler(dev, b.index, cso.raw);
@@ -588,7 +695,7 @@ index ab736c4..8fcd59a 100644
                  let c = sampler(*smp)?.cso(*key)?;
                  unsafe {
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
-index 118a3cb..281379d 100644
+index 118a3cb..ea609e2 100644
 --- a/src/gallium/relish_gallium.c
 +++ b/src/gallium/relish_gallium.c
 @@ -52,6 +52,12 @@ struct rg_device {
@@ -604,7 +711,16 @@ index 118a3cb..281379d 100644
     /* the current render pass: its sample count (the rasterizer's multisample bit) and its resolves */
     uint32_t pass_samples;
     struct {
-@@ -141,6 +147,9 @@ rg_device_destroy(rg_device *dev)
+@@ -100,6 +106,8 @@ struct rg_texture {
+    uint32_t type;
+    /* sampled views, made on first use: [0] every level, [1 + i] level i alone */
+    struct pipe_sampler_view *views[1 + RG_MAX_VIEW_LEVELS];
++   /* ios-sweet: views with a component mapping (the level word's bit 30), made on first use */
++   struct { int32_t key; struct pipe_sampler_view *view; } swz_views[8];
+ };
+ 
+ struct rg_sampler {
+@@ -141,6 +149,9 @@ rg_device_destroy(rg_device *dev)
     for (unsigned i = 0; i < ARRAY_SIZE(dev->rast); i++)
        if (dev->rast[i])
           dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast[i]);
@@ -614,7 +730,138 @@ index 118a3cb..281379d 100644
     dev->ctx->destroy(dev->ctx);
     dev->screen->destroy(dev->screen);
     driDestroyOptionInfo(&dev->driconf_info);
-@@ -675,9 +684,11 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
+@@ -250,6 +261,73 @@ struct lower_data {
+    bool failed;
+ };
+ 
++/* ios-sweet (2026-12-15, Safari's WebContent aborted on "Metal failed to build render pipeline"): framebuffer fetch.
++ * metal2vulkan, on a device with rasterization-order attachment access, reads a color attachment as the input attachment
++ * of its index (subpassLoad). Here such a read becomes a read of the fragment output of that location, marked
++ * fb_fetch_output: freedreno's ir3 turns it into a read of the framebuffer (nir_lower_fb_read, txf_ms_fb) and fd6 binds
++ * the render target for it, in GMEM and in sysmem. The input attachment itself is not bound (plan_bindings skips it). */
++struct lower_data;
++static const rg_binding *find_binding(const struct lower_data *ld, const nir_variable *var);
++
++static bool
++lower_subpass_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct lower_data *ld = data;
++   if (intr->intrinsic != nir_intrinsic_image_deref_load)
++      return false;
++   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
++   nir_variable *var = d ? nir_deref_instr_get_variable(d) : NULL;
++   if (!var)
++      return false;
++   const struct glsl_type *t = glsl_without_array(var->type);
++   if (!glsl_type_is_image(t) && !glsl_type_is_texture(t))
++      return false;
++   enum glsl_sampler_dim dim = glsl_get_sampler_dim(t);
++   if (dim != GLSL_SAMPLER_DIM_SUBPASS && dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
++      return false;
++   nir_shader *s = b->shader;
++   /* the plan's color index for this input attachment (metal2vulkan numbers input attachments densely: fbtest2 read
++    * attachment 0 for [[color(2)]]); InputAttachmentIndex only when the plan names none */
++   const rg_binding *bd = ld ? find_binding(ld, var) : NULL;
++   unsigned color = bd && bd->kind == RG_BIND_ATTACHMENT ? bd->index : var->data.index;
++   unsigned loc = FRAG_RESULT_DATA0 + color;
++   if (rg_debug())
++      fprintf(stderr, "rg: fbfetch: input attachment %u (set %u binding %u) -> color %u (%s), %u components %u-bit\n",
++              var->data.index, var->data.descriptor_set, var->data.binding, color, bd ? "plan" : "shader",
++              intr->def.num_components, intr->def.bit_size);
++   nir_variable *out = nir_find_variable_with_location(s, nir_var_shader_out, loc);
++   if (!out) {
++      /* a color the function reads but does not write (fbtest2: path_blit reading [[color(2)]]): an output of its own,
++       * written back at the end with what the framebuffer holds (Metal leaves the attachment as it was); without the
++       * write ir3 dropped the output and the read gave 0 */
++      out = nir_variable_create(s, nir_var_shader_out, glsl_vec4_type(), "relish_fbfetch");
++      out->data.location = loc;
++      out->data.fb_fetch_output = true;
++      nir_function_impl *impl = nir_shader_get_entrypoint(s);
++      nir_builder e = nir_builder_at(nir_after_impl(impl));
++      nir_store_var(&e, out, nir_load_var(&e, out), 0xf);
++   }
++   out->data.fb_fetch_output = true;
++   s->info.fs.uses_fbfetch_output = true;
++   s->info.fs.fbfetch_coherent = true;   /* Metal orders a fetch after every earlier fragment of the pixel (fd6 prim_mode) */
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *v = nir_load_var(b, out);
++   unsigned want = intr->def.num_components, bits = intr->def.bit_size;
++   if (v->num_components < want)
++      v = nir_pad_vector_imm_int(b, v, 0, want);
++   else if (v->num_components > want)
++      v = nir_trim_vector(b, v, want);
++   if (v->bit_size != bits) {
++      nir_alu_type base = nir_alu_type_get_base_type(glsl_get_base_type(glsl_without_array(out->type)) == GLSL_TYPE_FLOAT ||
++                                                     glsl_get_base_type(glsl_without_array(out->type)) == GLSL_TYPE_FLOAT16
++                                                        ? nir_type_float : nir_type_uint);
++      v = base == nir_type_float ? nir_f2fN(b, v, bits) : nir_u2uN(b, v, bits);
++   }
++   nir_def_rewrite_uses(&intr->def, v);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
+ /* vulkan_resource_index(set, binding, array) -> (gallium index + array, 0); reindex adds; load_vulkan_descriptor passes
+  * the index through: what nir_lower_explicit_io's 32bit_index_offset format then reads as (block, offset) */
+ static bool
+@@ -432,6 +510,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    NIR_PASS(_, nir, nir_lower_memcpy);
++   if (stage == MESA_SHADER_FRAGMENT)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subpass_load, nir_metadata_control_flow, &ld);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
+    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
+    if (ld.failed) {
+@@ -465,6 +545,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+       case RG_BIND_IMAGE:
+          img = MAX2(img, bindings[i].index + 1);
+          break;
++      case RG_BIND_ATTACHMENT:
++         break;
+       default:
+          tex = MAX2(tex, bindings[i].index + 1);
+          break;
+@@ -631,6 +713,38 @@ static enum pipe_format
+ mtl_format(uint32_t f)
+ {
+    switch (f) {
++   /* ios-sweet (2026-12-15, WebKit): more of Metal's ordinary formats. A8Unorm is held as R8 and read through the
++    * view's (0, 0, 0, r) mapping, as metal2vulkan describes it without VK_FORMAT_A8_UNORM. */
++   case 1: return PIPE_FORMAT_R8_UNORM;             /* A8Unorm */
++   case 11: return PIPE_FORMAT_R8_SRGB;             /* R8Unorm_sRGB */
++   case 12: return PIPE_FORMAT_R8_SNORM;            /* R8Snorm */
++   case 13: return PIPE_FORMAT_R8_UINT;             /* R8Uint */
++   case 14: return PIPE_FORMAT_R8_SINT;             /* R8Sint */
++   case 20: return PIPE_FORMAT_R16_UNORM;           /* R16Unorm */
++   case 22: return PIPE_FORMAT_R16_SNORM;           /* R16Snorm */
++   case 23: return PIPE_FORMAT_R16_UINT;            /* R16Uint */
++   case 24: return PIPE_FORMAT_R16_SINT;            /* R16Sint */
++   case 32: return PIPE_FORMAT_R8G8_SNORM;          /* RG8Snorm */
++   case 33: return PIPE_FORMAT_R8G8_UINT;           /* RG8Uint */
++   case 34: return PIPE_FORMAT_R8G8_SINT;           /* RG8Sint */
++   case 60: return PIPE_FORMAT_R16G16_UNORM;        /* RG16Unorm */
++   case 62: return PIPE_FORMAT_R16G16_SNORM;        /* RG16Snorm */
++   case 63: return PIPE_FORMAT_R16G16_UINT;         /* RG16Uint */
++   case 64: return PIPE_FORMAT_R16G16_SINT;         /* RG16Sint */
++   case 72: return PIPE_FORMAT_R8G8B8A8_SNORM;      /* RGBA8Snorm */
++   case 73: return PIPE_FORMAT_R8G8B8A8_UINT;       /* RGBA8Uint */
++   case 74: return PIPE_FORMAT_R8G8B8A8_SINT;       /* RGBA8Sint */
++   case 91: return PIPE_FORMAT_R10G10B10A2_UINT;    /* RGB10A2Uint */
++   case 92: return PIPE_FORMAT_R11G11B10_FLOAT;     /* RG11B10Float */
++   case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;      /* RGB9E5Float */
++   case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;   /* BGR10A2Unorm */
++   case 103: return PIPE_FORMAT_R32G32_UINT;        /* RG32Uint */
++   case 104: return PIPE_FORMAT_R32G32_SINT;        /* RG32Sint */
++   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM; /* RGBA16Unorm */
++   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM; /* RGBA16Snorm */
++   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;  /* RGBA16Uint */
++   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;  /* RGBA16Sint */
++   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;  /* RGBA32Sint */
+    case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
+    case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
+    case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
+@@ -675,9 +789,11 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
     templ.width0 = width;
     templ.height0 = height;
     templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
@@ -628,7 +875,69 @@ index 118a3cb..281379d 100644
     templ.usage = PIPE_USAGE_DEFAULT;
     if (samples > 1) {
        templ.nr_samples = samples;
-@@ -1124,12 +1135,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+@@ -750,6 +866,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
+       return;
+    for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
+       pipe_sampler_view_release_ptr(&tex->views[i]);
++   for (unsigned i = 0; i < ARRAY_SIZE(tex->swz_views); i++)
++      pipe_sampler_view_release_ptr(&tex->swz_views[i].view);
+    pipe_resource_reference(&tex->res, NULL);
+    free(tex);
+ }
+@@ -872,9 +990,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
+    free(smp);
+ }
+ 
++/* VkComponentSwizzle (0 identity, 1 zero, 2 one, 3..6 r g b a) at component i as a pipe swizzle */
++static unsigned char
++pipe_swz(unsigned vk, unsigned i)
++{
++   switch (vk) {
++   case 1: return PIPE_SWIZZLE_0;
++   case 2: return PIPE_SWIZZLE_1;
++   case 3: return PIPE_SWIZZLE_X;
++   case 4: return PIPE_SWIZZLE_Y;
++   case 5: return PIPE_SWIZZLE_Z;
++   case 6: return PIPE_SWIZZLE_W;
++   default: return (unsigned char)(PIPE_SWIZZLE_X + i);
++   }
++}
++
+ static struct pipe_sampler_view *
+ texture_view(rg_device *dev, rg_texture *tex, int32_t level)
+ {
++   if (level >= 0 && (level & (1 << 30))) {   /* -1 (every level) has every bit set */
++      unsigned free_slot = ARRAY_SIZE(tex->swz_views);
++      for (unsigned i = 0; i < ARRAY_SIZE(tex->swz_views); i++) {
++         if (tex->swz_views[i].view && tex->swz_views[i].key == level)
++            return tex->swz_views[i].view;
++         if (!tex->swz_views[i].view && free_slot == ARRAY_SIZE(tex->swz_views))
++            free_slot = i;
++      }
++      if (free_slot == ARRAY_SIZE(tex->swz_views)) {
++         free_slot = 0;
++         pipe_sampler_view_release_ptr(&tex->swz_views[0].view);
++      }
++      struct pipe_sampler_view templ;
++      u_sampler_view_default_template(&templ, tex->res, tex->res->format);
++      int lvl = (level & 0xff) - 1;
++      if (lvl >= 0) {
++         templ.u.tex.first_level = lvl;
++         templ.u.tex.last_level = lvl;
++      }
++      unsigned swz = ((unsigned)level >> 8) & 0xffff;
++      templ.swizzle_r = pipe_swz(swz & 0xf, 0);
++      templ.swizzle_g = pipe_swz((swz >> 4) & 0xf, 1);
++      templ.swizzle_b = pipe_swz((swz >> 8) & 0xf, 2);
++      templ.swizzle_a = pipe_swz((swz >> 12) & 0xf, 3);
++      tex->swz_views[free_slot].key = level;
++      tex->swz_views[free_slot].view = dev->ctx->create_sampler_view(dev->ctx, tex->res, &templ);
++      return tex->swz_views[free_slot].view;
++   }
+    unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
+    if (!tex->views[slot]) {
+       struct pipe_sampler_view templ;
+@@ -1124,12 +1285,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
  #define RG_WINDING_FLIP 0
  #endif
  
@@ -645,7 +954,7 @@ index 118a3cb..281379d 100644
        struct pipe_rasterizer_state rs = {0};
        /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
         * .5, the first vertex provoking */
-@@ -1150,9 +1160,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+@@ -1150,9 +1310,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
        rs.point_quad_rasterization = 1;
        rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
        rs.multisample = ms;
@@ -674,14 +983,14 @@ index 118a3cb..281379d 100644
 +         raster_state(dev, key, a[0], a[1], a[2], a[3], ms, NULL, &dev->rast[key]);
 +      dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 +      return;
-    }
--   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
++   }
 +   for (unsigned i = 0; i < 16; i++) {
 +      if (dev->rast_bias[i].state && dev->rast_bias[i].key == key && !memcmp(dev->rast_bias[i].bias, dev->bias, sizeof dev->bias)) {
 +         dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast_bias[i].state);
 +         return;
 +      }
-+   }
+    }
+-   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 +   unsigned slot = dev->rast_bias_next++ % 16;
 +   void *made = NULL, *old = dev->rast_bias[slot].state;
 +   raster_state(dev, key, a[0], a[1], a[2], a[3], ms, dev->bias, &made);
@@ -713,7 +1022,7 @@ index 118a3cb..281379d 100644
  }
  
  void
-@@ -1244,6 +1310,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+@@ -1244,6 +1460,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
     rg_set_blend_color(dev, zero);
     rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
     rg_set_scissor(dev, 0, 0, fb.width, fb.height);
@@ -721,7 +1030,7 @@ index 118a3cb..281379d 100644
     rg_set_raster(dev, 0, 0, 0, 0);
     rg_bind_dsa(dev, NULL);
     /* each color attachment its own clear color: one clear per attachment */
-@@ -1297,6 +1364,20 @@ static enum pipe_format
+@@ -1297,6 +1514,20 @@ static enum pipe_format
  vk_vertex_format(uint32_t f)
  {
     switch (f) {
@@ -743,7 +1052,7 @@ index 118a3cb..281379d 100644
     case 10: return PIPE_FORMAT_R8_SNORM;
     case 13: return PIPE_FORMAT_R8_UINT;
 diff --git a/src/gallium/relish_gallium.h b/src/gallium/relish_gallium.h
-index 7649573..a52dc61 100644
+index 7649573..c4b9937 100644
 --- a/src/gallium/relish_gallium.h
 +++ b/src/gallium/relish_gallium.h
 @@ -19,7 +19,7 @@ typedef struct rg_fence rg_fence;
@@ -755,7 +1064,15 @@ index 7649573..a52dc61 100644
  /* Usage bits (MTLTextureUsage) */
  enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARGET = 4 };
  
-@@ -172,6 +172,8 @@ void rg_set_blend_color(rg_device *dev, const float rgba[4]);
+@@ -31,6 +31,7 @@ enum rg_binding_kind {
+    RG_BIND_SAMPLER = 2,  /* sampler state `index` */
+    RG_BIND_IMAGE = 3,    /* storage image: shader image `index` */
+    RG_BIND_COMBINED = 4, /* combined image sampler: sampler view and sampler state `index` */
++   RG_BIND_ATTACHMENT = 5, /* ios-sweet: framebuffer fetch's input attachment, `index` its color attachment (not bound) */
+ };
+ 
+ typedef struct rg_binding {
+@@ -172,6 +173,8 @@ void rg_set_blend_color(rg_device *dev, const float rgba[4]);
  /* the encoder's rasterizer state: MTLCullMode (0 none, 1 front, 2 back), MTLWinding (0 clockwise, 1 ccw),
   * MTLTriangleFillMode (0 fill, 1 lines), MTLDepthClipMode (0 clip, 1 clamp) */
  void rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp);

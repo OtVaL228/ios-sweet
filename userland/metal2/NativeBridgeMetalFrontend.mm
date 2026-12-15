@@ -295,10 +295,30 @@ static void flushSurfaces(NSMutableSet *surfaces) {
   gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
  }
 }
+// 2026-12-15 (WebKit on relish-metal: shapes drawn in part): a driver that cannot lay a texture over the buffer as asked
+// (freedreno's linear rows must be 64-byte aligned; WebKit's masks and video planes have rows of 208, 560, 5872
+// bytes) gets, for a texture shaders only read, a private texture of ours that every command buffer binding it first
+// fills from the buffer with a blit of its own on the same queue (copyStagedBefore), as the bridge stages such rows.
+static NBTexture *stagedTextureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row) {
+ if((d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite)) || d.textureType!=MTLTextureType2D || d.mipmapLevelCount>1 ||
+    d.sampleCount>1 || !row || (uint64_t)offset+(uint64_t)row*d.height>buffer.length)return nil;
+ MTLTextureDescriptor *pd=[d copy];pd.storageMode=MTLStorageModePrivate;pd.usage=d.usage|MTLTextureUsageShaderRead;
+ id<MTLTexture> t=[(id<MTLDevice>)gDeviceObject newTextureWithDescriptor:pd];
+ if(![(id)t isKindOfClass:[NBTexture class]])return nil;
+ objc_setAssociatedObject(t,"stageBuffer",buffer,OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(t,"stageAt",@[@(offset),@(row)],OBJC_ASSOCIATION_RETAIN);
+ static std::atomic<uint32_t> said{0};
+ if(said++<3)NBLOG(@"native-metal: texture over buffer staged: %lux%lu format %lu, rows %lu bytes apart (copied before each use)",
+  (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)row);
+ return (NBTexture *)t;
+}
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
- if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+ if(!handle){
+  if(NBTexture *staged=stagedTextureOnBuffer(buffer,d,offset,row))return staged;
+  NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;
+ }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
 }
@@ -400,6 +420,9 @@ static NBTexture *surfaceYCbCrTexture(NBBuffer *buffer,MTLTextureDescriptor *d,I
 - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
+ // 2026-12-15 (WebKit's path data on relish-metal, which has no linear textures): a 2D one is a texture over the buffer
+ // (staged when its rows do not suit the driver)
+ if(!handle && d.textureType==MTLTextureType2D)if(NBTexture *t=textureOnBuffer(self,d,offset,row,false))return (id<MTLTexture>)t;
  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;
@@ -819,6 +842,28 @@ static void dumpHangSource(NSString *tag) {
 @end
 // 2026-12-15 (convertedYCbCrTexture): fill the RGB texture from its surface's planes with a command buffer of its own,
 // committed on the same queue before `cb` (which is still being encoded), once per command buffer that binds it.
+// stagedTextureOnBuffer's copy: once per command buffer that binds the texture, a blit command buffer of its own on the
+// same queue, committed before it
+static void copyStagedBefore(NBCommandBuffer *cb,NBTexture *t) {
+ if(!cb || cb.committed)return;
+ NSMutableSet *done=objc_getAssociatedObject(cb,"stageDone");
+ if(!done){done=[NSMutableSet set];objc_setAssociatedObject(cb,"stageDone",done,OBJC_ASSOCIATION_RETAIN);}
+ NSValue *key=[NSValue valueWithNonretainedObject:t];
+ if([done containsObject:key])return;
+ [done addObject:key];
+ NBBuffer *buffer=objc_getAssociatedObject(t,"stageBuffer");NSArray *at=objc_getAssociatedObject(t,"stageAt");
+ if(!buffer || at.count!=2)return;
+ const NSUInteger offset=[at[0] unsignedIntegerValue],row=[at[1] unsignedIntegerValue];
+ const NSUInteger w=t.descriptor.width,h=t.descriptor.height;
+ if(t.surface)sys_dcache_flush(IOSurfaceGetBaseAddress(t.surface),IOSurfaceGetAllocSize(t.surface));   // decoder's DMA writes
+ id<MTLCommandBuffer> copy=[(id<MTLCommandQueue>)cb.queue commandBuffer];
+ id<MTLBlitCommandEncoder> e=[copy blitCommandEncoder];
+ if(!e)return;
+ [e copyFromBuffer:(id<MTLBuffer>)buffer sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:row*h
+  sourceSize:MTLSizeMake(w,h,1) toTexture:(id<MTLTexture>)t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+ [e endEncoding];
+ [copy commit];
+}
 static void convertYCbCrBefore(NBCommandBuffer *cb,NBTexture *rgb) {
  if(!cb || cb.committed)return;
  NSMutableSet *done=objc_getAssociatedObject(cb,"yccDone");
@@ -887,6 +932,7 @@ static void waitForResource(id resource) {
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
  if(texture && objc_getAssociatedObject(texture,"yccLuma"))convertYCbCrBefore(_commandBuffer,(NBTexture *)texture);
+ if(texture && objc_getAssociatedObject(texture,"stageBuffer"))copyStagedBefore(_commandBuffer,(NBTexture *)texture);
  if(texture)[_commandBuffer.resourceOwners addObject:texture];
  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
@@ -950,6 +996,7 @@ static void waitForResource(id resource) {
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  [self.commandBuffer usedPipeline:state];
+ objc_setAssociatedObject(self,"pipeNames",objc_getAssociatedObject(state,"pipeNames"),OBJC_ASSOCIATION_RETAIN);
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
@@ -1018,8 +1065,14 @@ static void waitForResource(id resource) {
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
  const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
 }
+// diagnostics (2026-12-15, WebKit's shapes cut on relish-metal): /var/local/mtl2-trace-draw logs the first 300 draws
+// of a process (pipeline functions, primitive type and counts)
+static bool traceDraw(void) {static int on=-1;if(on<0)on=access("/var/local/mtl2-trace-draw",F_OK)==0;return on;}
+static std::atomic<uint32_t> gTracedDraws{0};
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  gDraws++;self.commandBuffer->encodedWork.draws++;
+ if(traceDraw() && gTracedDraws++<300)NBLOG(@"native-metal: trace draw %@: type %lu start %lu count %lu instances %lu base %lu",
+  objc_getAssociatedObject(self,"pipeNames"),(unsigned long)t,(unsigned long)s,(unsigned long)n,(unsigned long)i,(unsigned long)b);
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
@@ -1033,6 +1086,8 @@ static void waitForResource(id resource) {
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer.resourceOwners addObject:b];
  gDraws++;self.commandBuffer->encodedWork.draws++;
+ if(traceDraw() && gTracedDraws++<300)NBLOG(@"native-metal: trace indexed draw %@: type %lu count %lu index type %lu offset %lu instances %lu base vertex %ld base instance %lu",
+  objc_getAssociatedObject(self,"pipeNames"),(unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)i,(long)v,(unsigned long)bi);
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
@@ -2166,6 +2221,7 @@ static dispatch_queue_t compileQueue(void) {
   return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);}
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
  objc_setAssociatedObject(state,"pipeTag",[NSString stringWithFormat:@"v%@/f%@",functionTag(d.vertexFunction),functionTag(d.fragmentFunction)],OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(state,"pipeNames",[NSString stringWithFormat:@"%@/%@",d.vertexFunction.name,d.fragmentFunction.name],OBJC_ASSOCIATION_RETAIN);
  return (id<MTLRenderPipelineState>)state;
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {

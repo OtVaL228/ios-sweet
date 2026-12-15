@@ -125,6 +125,31 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   mtltest still PASS, Minecraft unchanged. Next: apps one by one on relish-metal (Telegram, WebKit), then backboardd with
   a fallback to the bridge.
 
+- 2026-12-15/16, system-wide relish-metal, step 2 (apps). Safari's WebKit (WebContent, WebKit.GPU) on relish-metal:
+  - refused pipelines for IndependentBlending and blending into R32_SFLOAT: relish-metal's profile (the Vulkan 1.2
+    floor) now has independentBlend, depthClamp and COLOR_ATTACHMENT_BLEND on every non-integer color format, as
+    Turnip reports the a6xx (gallium already blends each attachment its own way);
+  - WebContent aborted ("Metal failed to build render pipeline") on framebuffer fetch (path_blit, fixed_frag_*_cph):
+    the profile now names rasterizationOrderColorAttachmentAccess (+ VK_EXT_rasterization_order_attachment_access),
+    metal2vulkan then reads a color as an input attachment, relish_gallium.c lower_subpass_load turns that read into
+    a read of the fragment output of the plan's color (RG_BIND_ATTACHMENT carries it), marked fb_fetch_output,
+    which ir3 lowers to a framebuffer read; Mesa patch 0018 renders a batch with framebuffer reads in sysmem (in GMEM
+    the second of two draws read the clear color). userland/metal2/test/fbtest (two draws reading [[color(0)]]):
+    PASS on both drivers;
+  - pixel formats: A8Unorm (held as R8, read through metal2vulkan's (0, 0, 0, r) view: relish-metal now applies that
+    one component mapping; applying every mapping broke BGRA surfaces) and ~30 more of Metal's ordinary formats;
+    nmb_buffer/texture_set_purgeable_state answered (never volatile);
+  - frontend, for any driver: a texture over a buffer whose rows the driver refuses (freedreno wants 64-byte rows;
+    WebKit's masks and '420f' planes: 208, 560, 5872 bytes) and a 2D linear texture (relish-metal has none) become a
+    private texture filled by a blit before each command buffer that binds it.
+  Sites open on relish-metal, but shapes come out cut (the "Shop gifts" button a wedge, icons in part). Its paths:
+  path_cubic accumulates coverage into an R32Float attachment 2 (instanced strips, blend one + one), path_blit reads
+  it by framebuffer fetch. userland/metal2/test/fbtest2 reproduces it: the accumulation alone is right (1.0), the
+  fetch of attachment 2 reads 0 on relish-metal (RGBA8 too, and with the function writing attachment 2 too); the
+  plan's color index (2) reaches the lowering. Next: freedreno's framebuffer reads of an attachment other than 0
+  (fd6 fb_read_patches / ir3 bindless fb read slot). WebKit stays on the bridge until then (relish-metal-clients:
+  minecraftpe).
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

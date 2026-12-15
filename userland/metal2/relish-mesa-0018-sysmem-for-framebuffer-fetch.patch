@@ -1,0 +1,17 @@
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -744,6 +744,13 @@
+    if (pfb->zsbuf.texture && fd_resource(pfb->zsbuf.texture)->b.is_shared)
+       sysmem = true;
+ 
++   /* ios-sweet (relish-metal, 0018): framebuffer fetch (WebKit's path and blend pipelines) read stale colors in GMEM
++    * (userland/metal2/test/fbtest: the second of two draws read the clear color); in sysmem each draw reads what the
++    * one before wrote. A batch with framebuffer reads renders in sysmem.
++    */
++   if (batch->fb_read_patches.size > 0)
++      sysmem = true;
++
+    /* Layered rendering always needs bypass. */
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       struct pipe_surface *psurf = &pfb->cbufs[i];
