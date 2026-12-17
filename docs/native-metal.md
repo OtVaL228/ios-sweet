@@ -250,6 +250,13 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
     bytes, draws with their vertices, mvp, texture matrix), /var/local/mtl2-trace-new (first draw of each pipeline).
   User: the keyboard is right, Control Center without artifacts.
 
+- 2026-12-17, Metal for every app on relish-metal: "@apps" in /var/local/mtl2-clients and /var/local/relish-metal-clients
+  lists every process whose executable is inside an .app bundle (apps and their extensions, not the daemons);
+  "-NAME" still wins. On the phone now: mtl2-clients "... @apps -SpringBoard", relish-metal-clients "... @apps -Telegram
+  -SpringBoard" (SpringBoard.app matches @apps too; kept out until tried on its own). User: Photos, Weather, Music,
+  Notes, Settings, Calculator, Clock, Files, Camera, Stocks all open and work; Photos (MobileSlideShow), Notes,
+  Spotlight and Maps made relish-metal devices, the others none (CoreAnimation only, drawn by backboardd).
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

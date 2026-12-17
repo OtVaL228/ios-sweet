@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The per-process nmb_* dispatch for SweetMetal2: relish-metal (librelish_nmb.dylib, Mesa gallium freedreno) or our
 metal2vulkan bridge (its nmb_* renamed m2v_nmb_*), chosen once per process by RELISH_METAL=1/0 or
-/var/local/relish-metal-clients (a name a line, "*", "-NAME"). docs/native-metal.md, step 4.
+/var/local/relish-metal-clients (a name a line, "*", "@apps", "-NAME"). docs/native-metal.md, step 4.
 
   mknmbdispatch.py RELISH_GPU bridge/NativeMetalObjects.h out.c out.syms
 
@@ -17,6 +17,18 @@ import re, subprocess, sys
 relish, hdr, out_c, out_syms = sys.argv[1:5]
 subprocess.run([sys.executable, relish + '/tools/nmbdispatch.py', hdr, out_c, out_syms], check=True)
 c = open(out_c).read()
+
+# ios-sweet (2026-12-17, Metal for every app on relish-metal): "@apps" in /var/local/relish-metal-clients lists every
+# process whose executable is inside an .app bundle (apps, their extensions), not the system's daemons
+APPS_OLD = '        if (!strcmp(line, "*") || !strcmp(line, me)) on = 1;'
+assert APPS_OLD in c, 'nmbdispatch.py listed() changed'
+c = c.replace(APPS_OLD, '        if (!strcmp(line, "*") || !strcmp(line, me) || (!strcmp(line, "@apps") && sweet_is_app())) on = 1;')
+c = c.replace('static int listed(void) {', """#include <mach-o/dyld.h>
+static int sweet_is_app(void) {
+    char exe[PATH_MAX]; uint32_t size = sizeof exe;
+    return _NSGetExecutablePath(exe, &size) == 0 && strstr(exe, ".app/") != NULL;
+}
+static int listed(void) {""", 1)
 
 # relish-metal's own nmb_ exports decide which functions are missing there
 nm = subprocess.run(['nm', '-gU', relish + '/out/librelish_nmb.dylib'], capture_output=True, text=True, check=True).stdout

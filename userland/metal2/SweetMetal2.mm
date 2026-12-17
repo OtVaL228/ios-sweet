@@ -127,6 +127,7 @@ static void missing(const char *cls, const char *sel)
 }
 @end
 
+#include <mach-o/dyld.h>
 static bool listed(void)
 {
 	FILE *f = fopen("/var/local/mtl2-clients", "r");
@@ -136,13 +137,17 @@ static bool listed(void)
 	size_t n = fread(text, 1, sizeof(text) - 1, f);
 	fclose(f);
 	text[n] = 0;
-	/* names, "*" = all, "-NAME" = never NAME (wins over "*") */
+	/* names, "*" = all, "@apps" = every process whose executable is in an .app bundle (2026-12-17), "-NAME" = never NAME
+	 * (wins over "*" and "@apps") */
+	char exe[PATH_MAX];
+	uint32_t exesize = sizeof(exe);
+	const bool app = _NSGetExecutablePath(exe, &exesize) == 0 && strstr(exe, ".app/") != NULL;
 	char *save = NULL;
 	bool yes = false;
 	for (char *name = strtok_r(text, " ,\t\r\n", &save); name; name = strtok_r(NULL, " ,\t\r\n", &save)) {
 		if (name[0] == '-' && !strcmp(name + 1, getprogname()))
 			return false;
-		if (!strcmp(name, "*") || !strcmp(name, getprogname()))
+		if (!strcmp(name, "*") || !strcmp(name, getprogname()) || (!strcmp(name, "@apps") && app))
 			yes = true;
 	}
 	return yes;
@@ -158,6 +163,7 @@ static bool listed(void)
  * the layer up to the screen. The first drawable sizes are logged either way (how the game picks them).
  */
 #include <CoreGraphics/CoreGraphics.h>
+#include <mach-o/dyld.h>
 static double sm2_scale;
 static IMP sm2_old_scale, sm2_old_native, sm2_old_drawable;
 static CGFloat sm2_scale_hook(id self, SEL sel)
