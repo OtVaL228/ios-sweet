@@ -270,6 +270,13 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   refusals are gone. Left: AegirPoster's "this binding shape needs a render pipeline variant", PosterBoard's
   "surface texture refused: plane 0 of 0".
 
+- 2026-12-17, render pipeline variants in relish-metal: a binding shape whose metal2vulkan plan asks for a variant
+  (AegirPoster: srgb_textures, a fragment texture whose sRGB decode the shader does itself) no longer fails the command
+  buffer. RenderPipelineState::resolve compiles it with compile_render_variant (the pipeline's descriptor is kept), keeps
+  variants by key and the shapes each draws (routes), and the draw runs with the variant's shaders, state and vertex
+  elements. A variant asking for yet another one is still refused. AegirPoster: no failed command buffers; the Earth
+  draws (user), with some stutter when waking.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

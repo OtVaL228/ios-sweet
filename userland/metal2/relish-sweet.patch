@@ -934,10 +934,62 @@ index 8aca506..519aecb 100644
  pub unsafe extern "C" fn nmb_command_buffer_diagnostic_id(_a0: *mut c_void) -> u64 {
      missing("nmb_command_buffer_diagnostic_id");
 diff --git a/metal/src/render.rs b/metal/src/render.rs
-index ab736c4..02aeeb7 100644
+index ab736c4..dbb434c 100644
 --- a/metal/src/render.rs
 +++ b/metal/src/render.rs
-@@ -230,7 +230,10 @@ impl Device {
+@@ -11,7 +11,7 @@ use metal2vulkan::bind::{
+     BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, DrawCall, IndexBufferRef, IndirectRef,
+     StageTable,
+ };
+-use metal2vulkan::cache::SpecializationKey;
++use metal2vulkan::cache::{SpecializationKey, VariantKey};
+ use metal2vulkan::pipeline::{
+     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipeline as M2vRenderPipeline,
+     RenderPipelineDescriptor as M2vRenderPipelineDescriptor, Stage, StageSource, VertexAttributeDescriptor,
+@@ -125,6 +125,14 @@ struct StageCode {
+ 
+ struct RenderInner {
+     dev: Rc<DeviceInner>,
++    /// ios-sweet (2026-12-17, AegirPoster: srgb_textures): the descriptor, for the variants a binding shape asks for
++    desc: M2vRenderPipelineDescriptor,
++    /// the variant this pipeline was compiled as (empty: the pipeline itself)
++    key: VariantKey,
++    /// variants compiled from this pipeline, by key
++    variants: RefCell<HashMap<VariantKey, RenderPipelineState>>,
++    /// binding shapes a variant draws (so the plan is made once)
++    routes: RefCell<HashMap<BindShape, RenderPipelineState>>,
+     pipeline: M2vRenderPipeline,
+     vertex: StageCode,
+     fragment: Option<StageCode>,
+@@ -138,6 +146,8 @@ struct RenderInner {
+ impl Drop for RenderInner {
+     fn drop(&mut self) {
+         self.plans.borrow_mut().clear();
++        self.routes.borrow_mut().clear();
++        self.variants.borrow_mut().clear();
+         for (_, v) in self.velems.borrow_mut().drain() {
+             unsafe { rg_velems_destroy(self.dev.raw, v) };
+         }
+@@ -201,6 +211,18 @@ impl Device {
+             d.stencil_format = Some(mtl::PixelFormat::try_from(f)?);
+         }
+         let pipeline = self.0.m2v.compile_render_pipeline(&d, &Budget::standard())?;
++        render_state_from(&self.0, d, pipeline, VariantKey::new())
++    }
++}
++
++/// ios-sweet: a RenderPipelineState over a compiled metal2vulkan pipeline (the pipeline itself, or one of its variants)
++fn render_state_from(
++    dev: &Rc<DeviceInner>,
++    d: M2vRenderPipelineDescriptor,
++    pipeline: M2vRenderPipeline,
++    key: VariantKey,
++) -> Result<RenderPipelineState> {
++    {
+         let code = |stage: vk::ShaderStage| -> Result<Option<StageCode>> {
+             match pipeline.stages.iter().find(|s| s.stage == stage) {
+                 Some(s) => Ok(Some(StageCode { spirv: s.spirv.to_vec(), entry: CString::new(s.entry_point.to_string())? })),
+@@ -230,11 +252,18 @@ impl Device {
              }
          }
          if !pipeline.vertex_input.pulled.is_empty() {
@@ -947,9 +999,19 @@ index ab736c4..02aeeb7 100644
 +                .collect();
 +            return Err(format!("the vertex descriptor has attributes the shader would fetch itself (not handled yet): {}", list.join("; ")).into());
          }
-         let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
+-        let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
++        let state = unsafe { rg_render_state_create(dev.raw, &rd) };
          Ok(RenderPipelineState(Rc::new(RenderInner {
-@@ -248,11 +251,14 @@ impl Device {
+-            dev: self.0.clone(),
++            dev: dev.clone(),
++            desc: d,
++            key,
++            variants: RefCell::new(HashMap::new()),
++            routes: RefCell::new(HashMap::new()),
+             pipeline,
+             vertex,
+             fragment,
+@@ -248,11 +277,14 @@ impl Device {
  
  impl RenderPipelineState {
      /// The vertex element state for these per-binding strides (binding order); null without vertex input.
@@ -965,7 +1027,7 @@ index ab736c4..02aeeb7 100644
          if let Some(v) = self.0.velems.borrow().get(&strides) {
              return Ok(*v);
          }
-@@ -264,7 +270,7 @@ impl RenderPipelineState {
+@@ -264,7 +296,7 @@ impl RenderPipelineState {
          let bindings: Vec<rg_vertex_binding> = vi
              .bindings
              .iter()
@@ -974,7 +1036,7 @@ index ab736c4..02aeeb7 100644
              .map(|(b, &stride)| rg_vertex_binding {
                  binding: b.binding,
                  stride,
-@@ -273,7 +279,7 @@ impl RenderPipelineState {
+@@ -273,7 +305,7 @@ impl RenderPipelineState {
              })
              .collect();
          let v = unsafe {
@@ -983,16 +1045,54 @@ index ab736c4..02aeeb7 100644
          };
          if v.is_null() {
              return Err("gallium could not make the vertex element state".into());
-@@ -290,7 +296,7 @@ impl RenderPipelineState {
-         if !plan.variant.is_empty() {
-             return Err("this binding shape needs a render pipeline variant (not handled yet)".into());
+@@ -282,15 +314,41 @@ impl RenderPipelineState {
+         Ok(v)
+     }
+ 
+-    fn plan_for(&self, shape: &BindShape) -> Result<Rc<RenderPlan>> {
++    /// ios-sweet: the pipeline that draws `shape` (this one, or the variant its plan asks for: metal2vulkan's
++    /// compile_render_variant, kept by key) and its plan
++    fn resolve(&self, shape: &BindShape) -> Result<(RenderPipelineState, Rc<RenderPlan>)> {
+         if let Some(p) = self.0.plans.borrow().get(shape) {
+-            return Ok(p.clone());
++            return Ok((self.clone(), p.clone()));
++        }
++        let routed = self.0.routes.borrow().get(shape).cloned();
++        if let Some(v) = routed {
++            return v.resolve(shape);
+         }
+         let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+-        if !plan.variant.is_empty() {
+-            return Err("this binding shape needs a render pipeline variant (not handled yet)".into());
++        if plan.variant == self.0.key {
++            return Ok((self.clone(), self.plan_for(shape, plan)?));
++        }
++        if !self.0.key.is_empty() {
++            return Err(format!("a render pipeline variant asks for another variant: {:?}", plan.variant).into());
          }
 -        let (bindings, sources) = plan_bindings(&plan)?;
++        let existing = self.0.variants.borrow().get(&plan.variant).cloned();
++        let variant = match existing {
++            Some(v) => v,
++            None => {
++                let dev = &self.0.dev;
++                let compiled = dev.m2v.compile_render_variant(&self.0.desc, &plan.variant, &Budget::standard())?;
++                let v = render_state_from(dev, self.0.desc.clone(), compiled, plan.variant.clone())?;
++                self.0.variants.borrow_mut().insert(plan.variant.clone(), v.clone());
++                v
++            }
++        };
++        let (v, p) = variant.resolve(shape)?;
++        self.0.routes.borrow_mut().insert(shape.clone(), variant);
++        Ok((v, p))
++    }
++
++    fn plan_for(&self, shape: &BindShape, plan: BindingPlan) -> Result<Rc<RenderPlan>> {
 +        let (bindings, sources) = plan_bindings(&plan, &self.0.pipeline.layout, &self.0.dev)?;
          let entry = Rc::new(RenderPlan { plan, bindings, sources, shaders: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
          Ok(entry)
-@@ -684,6 +690,10 @@ impl RenderCommandEncoder<'_> {
+@@ -684,6 +742,10 @@ impl RenderCommandEncoder<'_> {
      pub fn set_triangle_fill_lines(&mut self, lines: bool) {
          self.raster(2, lines as u32)
      }
@@ -1003,7 +1103,25 @@ index ab736c4..02aeeb7 100644
      /// `setDepthClipMode:` (false: clip, true: clamp)
      pub fn set_depth_clamp(&mut self, clamp: bool) {
          self.raster(3, clamp as u32)
-@@ -829,7 +839,8 @@ impl RenderCommandEncoder<'_> {
+@@ -803,7 +865,7 @@ impl RenderCommandEncoder<'_> {
+     pub fn end_encoding(self) {}
+ 
+     fn draw(&mut self, ty: PrimitiveType, call: DrawCall, indexed: Option<(&Buffer, u32)>) -> Result<()> {
+-        let pso = self.pso.clone().ok_or("draw without a render pipeline state")?;
++        let base = self.pso.clone().ok_or("draw without a render pipeline state")?;
+         let dev = self.cb.dev.0.raw;
+         let mut state = BindState::default();
+         state.stages.insert(Stage::Vertex, self.vertex.clone());
+@@ -811,7 +873,7 @@ impl RenderCommandEncoder<'_> {
+         if self.shape.is_none() {
+             self.shape = Some(state.shape());
+         }
+-        let plan = pso.plan_for(self.shape.as_ref().unwrap())?;
++        let (pso, plan) = base.resolve(self.shape.as_ref().unwrap())?;
+         let cmds = plan.plan.instantiate_draw(&state, &call)?;
+         if cmds.index_overrun.is_some() {
+             return Err("the draw reads indices past its index buffer (not handled yet)".into());
+@@ -829,7 +891,8 @@ impl RenderCommandEncoder<'_> {
                  VertexStride::PerBind => cmds.vertex_strides.iter().find(|(n, _)| *n == b.binding).map(|(_, s)| *s).unwrap_or(0),
              })
              .collect();
@@ -1013,7 +1131,7 @@ index ab736c4..02aeeb7 100644
          if !plan.plan.vertex_buffers.is_empty() {
              let count = plan.plan.vertex_buffers.iter().map(|v| v.binding + 1).max().unwrap_or(0) as usize;
              let mut vbs = vec![rg_vb { buffer: std::ptr::null_mut(), offset: 0, bytes: std::ptr::null(), size: 0 }; count];
-@@ -879,7 +890,6 @@ impl RenderCommandEncoder<'_> {
+@@ -879,7 +942,6 @@ impl RenderCommandEncoder<'_> {
              }
              _ => return Err("this draw form is not handled yet".into()),
          };
@@ -1021,7 +1139,7 @@ index ab736c4..02aeeb7 100644
  
          // bindings (both stages' gallium slots: a binding's index is the same in either shader)
          for (i, b) in plan.bindings.iter().enumerate() {
-@@ -958,6 +968,19 @@ impl RenderCommandEncoder<'_> {
+@@ -958,6 +1020,19 @@ impl RenderCommandEncoder<'_> {
                  let c = sampler(*slot)?.cso(*key)?;
                  unsafe { rg_set_sampler(dev, b.index, c.raw) };
              }
