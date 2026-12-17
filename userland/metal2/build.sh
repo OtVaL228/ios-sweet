@@ -21,6 +21,10 @@ if xcrun -sdk iphoneos -f metal >/dev/null 2>&1; then
 	xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -c ycbcr.metal -o out/ycbcr.air &&
 	xcrun -sdk iphoneos metallib out/ycbcr.air -o out/ycbcr.metallib &&
 	{ echo "/* generated from ycbcr.metal (xcrun metal / metallib, see build.sh) */"; xxd -i -n kYCbCrMetallib out/ycbcr.metallib; } > ycbcr_metallib.h
+	# render targets staged off their surfaces' rows: the copy back (stagecopy.metal)
+	xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -c stagecopy.metal -o out/stagecopy.air &&
+	xcrun -sdk iphoneos metallib out/stagecopy.air -o out/stagecopy.metallib &&
+	{ echo "/* generated from stagecopy.metal (xcrun metal / metallib, see build.sh) */"; xxd -i -n kStageCopyMetallib out/stagecopy.metallib; } > stagecopy_metallib.h
 fi
 rm -rf "$B" && mkdir -p "$B"
 # RELISH_GPU=../metal-work/relish-gpu (docs/native-metal.md, step 4): each process chooses relish-metal

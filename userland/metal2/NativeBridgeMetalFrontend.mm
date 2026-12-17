@@ -299,14 +299,24 @@ static void flushSurfaces(NSMutableSet *surfaces) {
 // (freedreno's linear rows must be 64-byte aligned; WebKit's masks and video planes have rows of 208, 560, 5872
 // bytes) gets, for a texture shaders only read, a private texture of ours that every command buffer binding it first
 // fills from the buffer with a blit of its own on the same queue (copyStagedBefore), as the bridge stages such rows.
+// 2026-12-17 (backboardd on relish-metal: its 1125x2436 capture surface, rows 4512 bytes apart, was refused as a render
+// target): a render target is staged too, if its texels are 32-bit: a pass that loads it copies the surface in first, and
+// every command buffer that rendered into it ends with stage_copy (stagecopy.metal), a kernel writing it back into the
+// buffer at the surface's rows.
+static bool stageCopyFormat(MTLPixelFormat f) {
+ return f==MTLPixelFormatBGRA8Unorm || f==MTLPixelFormatBGRA8Unorm_sRGB || f==MTLPixelFormatRGBA8Unorm || f==MTLPixelFormatRGBA8Unorm_sRGB;
+}
 static NBTexture *stagedTextureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row) {
- if((d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite)) || d.textureType!=MTLTextureType2D || d.mipmapLevelCount>1 ||
+ const bool target=(d.usage&MTLTextureUsageRenderTarget)!=0;
+ if((d.usage&MTLTextureUsageShaderWrite) || (target && (!stageCopyFormat(d.pixelFormat) || (offset&3) || (row&3))) ||
+    d.textureType!=MTLTextureType2D || d.mipmapLevelCount>1 ||
     d.sampleCount>1 || !row || (uint64_t)offset+(uint64_t)row*d.height>buffer.length)return nil;
  MTLTextureDescriptor *pd=[d copy];pd.storageMode=MTLStorageModePrivate;pd.usage=d.usage|MTLTextureUsageShaderRead;
  id<MTLTexture> t=[(id<MTLDevice>)gDeviceObject newTextureWithDescriptor:pd];
  if(![(id)t isKindOfClass:[NBTexture class]])return nil;
  objc_setAssociatedObject(t,"stageBuffer",buffer,OBJC_ASSOCIATION_RETAIN);
  objc_setAssociatedObject(t,"stageAt",@[@(offset),@(row)],OBJC_ASSOCIATION_RETAIN);
+ if(target)objc_setAssociatedObject(t,"stageTarget",@YES,OBJC_ASSOCIATION_RETAIN);
  static std::atomic<uint32_t> said{0};
  if(said++<3)NBLOG(@"native-metal: texture over buffer staged: %lux%lu format %lu, rows %lu bytes apart (copied before each use)",
   (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)row);
@@ -891,6 +901,43 @@ static void convertYCbCrBefore(NBCommandBuffer *cb,NBTexture *rgb) {
  if(n<=3 || n%600==0)NBLOG(@"native-metal: YCbCr to RGB pass %llu (%lux%lu)",(unsigned long long)n,(unsigned long)rgb.descriptor.width,
   (unsigned long)rgb.descriptor.height);
 }
+#include "stagecopy_metallib.h"
+static id<MTLComputePipelineState> stageCopyPipeline(void) {
+ static std::mutex lock;static id<MTLComputePipelineState> state;static bool failed;
+ std::lock_guard<std::mutex> guard(lock);
+ if(state || failed)return state;
+ NSError *error=nil;
+ dispatch_data_t data=dispatch_data_create(kStageCopyMetallib,kStageCopyMetallib_len,nullptr,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+ id<MTLLibrary> library=[(id<MTLDevice>)gDeviceObject newLibraryWithData:data error:&error];
+ id<MTLFunction> f=[library newFunctionWithName:@"stage_copy"];
+ state=f?[(id<MTLDevice>)gDeviceObject newComputePipelineStateWithFunction:f error:&error]:nil;
+ if(!state){failed=true;NBLOG(@"native-metal: staged render targets: no copy-back pipeline: %@",error);}
+ return state;
+}
+// stagedTextureOnBuffer's render targets: the texels written back into the surface's buffer at its rows (stage_copy)
+static void stageCopyBack(NBCommandBuffer *cb,NSSet *targets) {
+ id<MTLComputePipelineState> state=stageCopyPipeline();
+ if(!state)return;
+ id<MTLComputeCommandEncoder> e=[(id<MTLCommandBuffer>)cb computeCommandEncoder];
+ if(!e)return;
+ [e setComputePipelineState:state];
+ for(NBTexture *t in targets){
+  NBBuffer *buffer=objc_getAssociatedObject(t,"stageBuffer");NSArray *at=objc_getAssociatedObject(t,"stageAt");
+  if(!buffer || at.count!=2)continue;
+  const MTLPixelFormat f=(MTLPixelFormat)t.descriptor.format;
+  const uint32_t p[4]={(uint32_t)([at[0] unsignedIntegerValue]/4),(uint32_t)([at[1] unsignedIntegerValue]/4),
+   (uint32_t)(f==MTLPixelFormatBGRA8Unorm || f==MTLPixelFormatBGRA8Unorm_sRGB),
+   (uint32_t)(f==MTLPixelFormatBGRA8Unorm_sRGB || f==MTLPixelFormatRGBA8Unorm_sRGB)};
+  [e setTexture:(id<MTLTexture>)t atIndex:0];
+  [e setBuffer:(id<MTLBuffer>)buffer offset:0 atIndex:0];
+  [e setBytes:p length:sizeof p atIndex:1];
+  const NSUInteger w=t.descriptor.width,h=t.descriptor.height;
+  [e dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];   // 64: within the 128 relish-metal's profile allows
+  static std::atomic<uint32_t> said{0};
+  if(said++<3)NBLOG(@"native-metal: staged render target %lux%lu written back into its surface (rows %u words)",(unsigned long)w,(unsigned long)h,p[1]);
+ }
+ [e endEncoding];
+}
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -1336,7 +1383,14 @@ static void scheduled(void *context);
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];self.drewSurface=YES;if(!self.drawnSurfaces)self.drawnSurfaces=[NSMutableArray array];[self.drawnSurfaces addObject:texture];}
+  NBTexture *texture=(NBTexture *)a.texture;
+  if(objc_getAssociatedObject(texture,"stageTarget")){   // staged render target (stagedTextureOnBuffer)
+   if(a.loadAction==MTLLoadActionLoad)copyStagedBefore(self,texture);
+   NSMutableSet *w=objc_getAssociatedObject(self,"stageWrites");
+   if(!w){w=[NSMutableSet set];objc_setAssociatedObject(self,"stageWrites",w,OBJC_ASSOCIATION_RETAIN);}
+   [w addObject:texture];
+  }
+  if(texture.surface){[_surfaces addObject:texture];self.drewSurface=YES;if(!self.drawnSurfaces)self.drawnSurfaces=[NSMutableArray array];[self.drawnSurfaces addObject:texture];}
   if(NBTexture *shadow=rotationShadowOf(texture))[_rotatedShadows addObject:shadow];   // rotated framebuffer
   [_resourceOwners addObject:texture];
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
@@ -1516,6 +1570,8 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
    if(n<=3 || n%600==0)NBLOG(@"native-metal: rotated framebuffer: turn %llu into surface %#x",(unsigned long long)n,IOSurfaceGetID(portrait.surface));
   }
  }
+ {NSSet *w=objc_getAssociatedObject(self,"stageWrites");
+  if(w.count && !self.encodeFailure)stageCopyBack(self,w);}
  self.committed=YES;
  self.committedUs=nowUs();
  {
