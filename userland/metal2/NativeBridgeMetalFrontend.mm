@@ -2207,7 +2207,14 @@ static char sweetMemoryOwnerKey;
  // guacamole: planar surfaces too (QuartzCore's 'b3a8' tiles, one plane after xnu 0143): the texture is the plane's texels,
  // at its offset in the surface's import, with its row stride
  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
- if(!surface || !d || (planes?plane>=planes:plane!=0)){NBLOG(@"native-metal: surface texture refused: plane %lu of %lu",(unsigned long)plane,(unsigned long)planes);return nil;}
+ if(!surface || !d || (planes?plane>=planes:plane!=0)){
+  // 2026-12-17 (PosterBoard): which argument, and the caller (symbols of the first return addresses)
+  NSMutableString *from=[NSMutableString string];
+  NSArray<NSString *> *stack=[NSThread callStackSymbols];
+  for(NSUInteger k=1;k<MIN(stack.count,(NSUInteger)6);k++)[from appendFormat:@" | %@",[stack[k] substringFromIndex:MIN((NSUInteger)40,stack[k].length)]];
+  NBLOG(@"native-metal: surface texture refused: plane %lu of %lu, surface %p, descriptor %@%@",(unsigned long)plane,(unsigned long)planes,surface,
+   d?[NSString stringWithFormat:@"%lux%lu f%lu",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat]:@"nil",from);
+  return nil;}
  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return nil;
  const size_t bytes=(allocation+page-1)&~(page-1);

@@ -297,6 +297,19 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   frame and the user saw no difference: reverted (the float16-only build is installed). The rest of the gap to the
   bridge (~78 ms) is elsewhere.
 
+- 2026-12-17, compute on relish-metal:
+  - AegirPoster's previews dispatch 1024 threads a group ("MaxComputeWorkGroupInvocations required 1024, available
+    128"): the profile now has Turnip's Adreno 640 compute limits (1024 invocations, 1024x1024x64, 32 KiB shared).
+  - test/cstest (256/512/1024-thread groups, a threadgroup-memory reduction) then hung relish-metal's process in ir3's
+    compile: ir3_context_error ends in UNREACHABLE, undefined in a release build, and spun. Mesa patch 0020
+    (relish-mesa-0020-*.patch) prints the error and aborts: "Unhandled intrinsic type: load_local_invocation_index". Any
+    kernel reading thread_index_in_threadgroup hung so, at any size: relish_gallium ran nir_lower_compute_system_values
+    before nir_lower_system_values (which makes the intrinsics); now in Turnip's order, local index lowered to the id.
+    cstest: the same as the bridge at every size.
+  - The wallpaper gallery's previews stay gray (PosterBoard: "surface texture refused ... surface 0x0"): the same on the
+    bridge and with no Metal at all for PosterBoard and the poster extensions, so not a Metal problem (their snapshot
+    IOSurfaces never arrive).
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

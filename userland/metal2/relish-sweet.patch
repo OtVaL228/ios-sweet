@@ -52,7 +52,7 @@ index f993668..22357f4 100644
      pub fn rg_set_vertex_buffers(dev: *mut rg_device, count: u32, vbs: *const rg_vb);
      pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..14a6834 100644
+index 7a0234e..45dca36 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
 @@ -29,7 +29,7 @@ use metal2vulkan::bind::{
@@ -64,7 +64,7 @@ index 7a0234e..14a6834 100644
  use metal2vulkan::device::{Device as M2vDevice, DeviceDescription, DevicePolicy};
  use metal2vulkan::library::Library as M2vLibrary;
  use metal2vulkan::pipeline::{ComputePipeline as M2vPipeline, ComputePipelineDescriptor, SlotClass, Stage, StageSource};
-@@ -68,6 +68,55 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
+@@ -68,6 +68,60 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
          let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
          p.optimal_tiling |= f;
      }
@@ -110,6 +110,11 @@ index 7a0234e..14a6834 100644
 +    // Without it metal2vulkan widens Metal's half math to 32 bits; ir3 runs it at full rate (Turnip's shaderFloat16)
 +    d.features.insert(metal2vulkan::device::VkFeature::ShaderFloat16);
 +    d.limits.max_sampler_anisotropy_bits = 16.0f32.to_bits();
++    // ios-sweet (2026-12-17, AegirPoster's previews: a kernel of 1024 threads a group, "available: 128"): the a6xx's
++    // compute limits as Turnip states them on the Adreno 640 (1024 invocations, 1024x1024x64, 32 KiB shared)
++    d.limits.max_compute_work_group_invocations = 1024;
++    d.limits.max_compute_work_group_size = [1024, 1024, 64];
++    d.limits.max_compute_shared_memory_size = 32768;
 +    // ASTC 4x4 (backboardd's assets): the a6xx samples and filters it (freedreno; Turnip textureCompressionASTC_LDR)
 +    let astc = vk::FormatFeatureFlags2::SAMPLED_IMAGE | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR
 +        | vk::FormatFeatureFlags2::TRANSFER_SRC | vk::FormatFeatureFlags2::TRANSFER_DST | vk::FormatFeatureFlags2::BLIT_SRC;
@@ -120,7 +125,7 @@ index 7a0234e..14a6834 100644
      // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
      let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
      for p in d.formats.formats.values_mut() {
-@@ -159,12 +208,28 @@ impl Device {
+@@ -159,12 +213,28 @@ impl Device {
  
      /// `newComputePipelineStateWithFunction:` for a function with its constant values.
      pub fn new_compute_pipeline_state_with(&self, function: FunctionDescriptor) -> Result<ComputePipelineState> {
@@ -151,7 +156,7 @@ index 7a0234e..14a6834 100644
              spirv: pipeline.stage.spirv.to_vec(),
              entry,
              push_size,
-@@ -172,7 +237,9 @@ impl Device {
+@@ -172,7 +242,9 @@ impl Device {
              plans: RefCell::new(HashMap::new()),
          })))
      }
@@ -161,7 +166,7 @@ index 7a0234e..14a6834 100644
      /// `newTextureWithDescriptor:` (private storage: contents through `replace_region` / `get_bytes`).
      pub fn new_texture(&self, desc: &TextureDescriptor) -> Result<Texture> {
          let bpp = unsafe { rg_format_bytes(desc.pixel_format) };
-@@ -231,6 +298,8 @@ impl Texture {
+@@ -231,6 +303,8 @@ impl Texture {
                  TextureType::D2Array => mtl::TextureType::Type2DArray,
                  TextureType::D3 => mtl::TextureType::Type3D,
                  TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
@@ -170,7 +175,7 @@ index 7a0234e..14a6834 100644
              },
              mtl::PixelFormat::try_from(desc.pixel_format)?,
          );
-@@ -238,7 +307,7 @@ impl Texture {
+@@ -238,7 +312,7 @@ impl Texture {
          facts.array_length = desc.array_length.max(1);
          facts.mipmap_level_count = desc.mipmap_level_count.max(1);
          facts.sample_count = desc.sample_count.max(1);
@@ -179,7 +184,7 @@ index 7a0234e..14a6834 100644
      }
  }
  
-@@ -252,6 +321,42 @@ impl Library {
+@@ -252,6 +326,42 @@ impl Library {
      pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
          self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
      }
@@ -222,7 +227,7 @@ index 7a0234e..14a6834 100644
      /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
      pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
          let mut d = FunctionDescriptor::new(self.inner.function(name)?);
-@@ -339,6 +444,10 @@ pub enum TextureType {
+@@ -339,6 +449,10 @@ pub enum TextureType {
      D2Array = 1,
      D3 = 2,
      D2Multisample = 3,
@@ -233,7 +238,7 @@ index 7a0234e..14a6834 100644
  }
  
  /// MTLTextureUsage bits
-@@ -425,6 +534,8 @@ struct TextureInner {
+@@ -425,6 +539,8 @@ struct TextureInner {
      facts: TextureFacts,
      /// a texture over a buffer keeps it
      _backing: Option<Buffer>,
@@ -242,7 +247,7 @@ index 7a0234e..14a6834 100644
  }
  
  impl Drop for TextureInner {
-@@ -449,6 +560,37 @@ struct SamplerCso {
+@@ -449,6 +565,37 @@ struct SamplerCso {
      raw: *mut rg_sampler,
  }
  
@@ -280,7 +285,7 @@ index 7a0234e..14a6834 100644
  impl Drop for SamplerCso {
      fn drop(&mut self) {
          unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
-@@ -484,7 +626,10 @@ impl SamplerState {
+@@ -484,7 +631,10 @@ impl SamplerState {
              compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
              border_color: v.border_color.as_raw(),
              reduction: v.reduction.as_raw(),
@@ -292,7 +297,7 @@ index 7a0234e..14a6834 100644
          };
          let raw = unsafe { rg_sampler_create(self.0.dev.raw, &d) };
          if raw.is_null() {
-@@ -504,9 +649,23 @@ enum Source {
+@@ -504,9 +654,23 @@ enum Source {
      Image { slot: u32, level: u32 },
      Sampler { slot: u32, key: SamplerKey },
      Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
@@ -316,7 +321,7 @@ index 7a0234e..14a6834 100644
      /// The buffer a texture over a buffer was made on.
      pub fn backing(&self) -> Option<&Buffer> {
          self.0._backing.as_ref()
-@@ -522,6 +681,17 @@ impl Texture {
+@@ -522,6 +686,17 @@ impl Texture {
          self.0.bytes_per_pixel
      }
  
@@ -334,7 +339,7 @@ index 7a0234e..14a6834 100644
      /// The size of mip `level` (width, height, depth).
      pub fn level_size(&self, level: u32) -> [u32; 3] {
          let d = &self.0.desc;
-@@ -532,7 +702,11 @@ impl Texture {
+@@ -532,7 +707,11 @@ impl Texture {
      fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
          let d = &self.0.desc;
          let s = self.level_size(level);
@@ -347,7 +352,7 @@ index 7a0234e..14a6834 100644
          if level >= d.mipmap_level_count.max(1) || slice >= slices {
              return Err(format!("level {level} / slice {slice} out of range").into());
          }
-@@ -547,9 +721,7 @@ impl Texture {
+@@ -547,9 +726,7 @@ impl Texture {
      /// `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`
      pub fn replace_region(&self, region: Region, level: u32, slice: u32, bytes: &[u8], bytes_per_row: u32, bytes_per_image: u32) -> Result<()> {
          self.check(level, slice, &region)?;
@@ -358,7 +363,7 @@ index 7a0234e..14a6834 100644
          if (bytes.len() as u64) < need {
              return Err(format!("{} bytes given, the region needs {need}", bytes.len()).into());
          }
-@@ -572,9 +744,7 @@ impl Texture {
+@@ -572,9 +749,7 @@ impl Texture {
      /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:`
      pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u32, bytes_per_image: u32, region: Region, level: u32, slice: u32) -> Result<()> {
          self.check(level, slice, &region)?;
@@ -369,7 +374,7 @@ index 7a0234e..14a6834 100644
          if (bytes.len() as u64) < need {
              return Err(format!("{} bytes of room, the region needs {need}", bytes.len()).into());
          }
-@@ -618,6 +788,12 @@ impl Drop for ComputeState {
+@@ -618,6 +793,12 @@ impl Drop for ComputeState {
  
  struct PipelineInner {
      dev: Rc<DeviceInner>,
@@ -382,7 +387,7 @@ index 7a0234e..14a6834 100644
      pipeline: M2vPipeline,
      spirv: Vec<u32>,
      entry: CString,
-@@ -629,15 +805,44 @@ struct PipelineInner {
+@@ -629,15 +810,44 @@ struct PipelineInner {
  pub struct ComputePipelineState(Rc<PipelineInner>);
  
  impl ComputePipelineState {
@@ -432,7 +437,7 @@ index 7a0234e..14a6834 100644
          let sources = staged.into_iter().map(|(_, src)| src).collect();
          let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
-@@ -680,7 +885,8 @@ impl ComputePipelineState {
+@@ -680,7 +890,8 @@ impl ComputePipelineState {
  }
  
  /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
@@ -442,7 +447,7 @@ index 7a0234e..14a6834 100644
      let (mut bindings, mut sources) = (Vec::new(), Vec::new());
          // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
          // numbering, so a combined image sampler takes the same index in both), shader images
-@@ -690,8 +896,41 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -690,8 +901,41 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
              *n - 1
          };
          let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
@@ -484,7 +489,7 @@ index 7a0234e..14a6834 100644
              let stage = match &w.source {
                  WriteSource::Buffer { slot, .. }
                  | WriteSource::InlineBytes { slot, .. }
-@@ -711,7 +950,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -711,7 +955,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
                  }
                  WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
@@ -493,7 +498,7 @@ index 7a0234e..14a6834 100644
                  }
                  WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
                      RG_BIND_SAMPLER,
-@@ -729,11 +968,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -729,11 +973,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      next(&mut tex),
                      Source::Combined {
                          tex: ts.index,
@@ -516,7 +521,7 @@ index 7a0234e..14a6834 100644
                  _ => return Err(not_yet()),
              };
              bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-@@ -896,7 +1145,8 @@ struct EncState {
+@@ -896,7 +1150,8 @@ struct EncState {
      /// bumped by every bind that can change the plan or the instantiation (not by new setBytes contents)
      gen: u64,
      shape: Option<(u64, BindShape)>,
@@ -526,7 +531,7 @@ index 7a0234e..14a6834 100644
      last: Option<LastDispatch>,
      /// held, so a bound compute state outlives its pipeline while gallium has it bound
      applied_state: Option<Rc<ComputeState>>,
-@@ -1131,6 +1381,8 @@ fn apply_texture_binding(
+@@ -1131,6 +1386,8 @@ fn apply_texture_binding(
          let (view, smp) = match source {
              Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
              Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
@@ -535,7 +540,7 @@ index 7a0234e..14a6834 100644
              Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
              Source::Image { slot, level } => {
                  let t = texture(*slot)?;
-@@ -1174,23 +1426,23 @@ impl EncState {
+@@ -1174,23 +1431,23 @@ impl EncState {
      }
  
      fn dispatch(&mut self, dev: *mut rg_device, grid: [u32; 3], tpg: [u32; 3], threads: bool) -> Result<()> {
@@ -566,7 +571,7 @@ index 7a0234e..14a6834 100644
              }
          };
  
-@@ -1346,6 +1598,11 @@ impl BlitCommandEncoder<'_> {
+@@ -1346,6 +1603,11 @@ impl BlitCommandEncoder<'_> {
          unsafe { rg_copy_buffer(self.cb.dev.0.raw, src.0.raw, src_offset, dst.0.raw, dst_offset, size) }
      }
  
@@ -1308,7 +1313,7 @@ index ab736c4..dbb434c 100644
                  let c = sampler(*smp)?.cso(*key)?;
                  unsafe {
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
-index 118a3cb..542c0d6 100644
+index 118a3cb..67dea41 100644
 --- a/src/gallium/relish_gallium.c
 +++ b/src/gallium/relish_gallium.c
 @@ -20,6 +20,8 @@
@@ -1513,7 +1518,25 @@ index 118a3cb..542c0d6 100644
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
     if (ld.failed) {
-@@ -465,6 +591,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -447,9 +573,15 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
+-   if (stage == MESA_SHADER_COMPUTE)
+-      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
++   /* ios-sweet (2026-12-17, userland/metal2/test/cstest: ir3 "Unhandled intrinsic type: load_local_invocation_index", a
++    * Metal kernel reading thread_index_in_threadgroup): system values become intrinsics first (nir_lower_system_values),
++    * then the compute ones are lowered, local_invocation_index from local_invocation_id (ir3 has no index), as Turnip
++    * orders them. Before, the compute pass ran first and saw only the variables. */
+    NIR_PASS(_, nir, nir_lower_system_values);
++   if (stage == MESA_SHADER_COMPUTE) {
++      const struct nir_lower_compute_system_values_options cs_opts = {.lower_local_invocation_index = true};
++      NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_opts);
++   }
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
+    NIR_PASS(_, nir, nir_opt_dce);
+ 
+@@ -465,6 +597,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
        case RG_BIND_IMAGE:
           img = MAX2(img, bindings[i].index + 1);
           break;
@@ -1522,7 +1545,7 @@ index 118a3cb..542c0d6 100644
        default:
           tex = MAX2(tex, bindings[i].index + 1);
           break;
-@@ -477,6 +605,15 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -477,6 +611,15 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
     if (stage != MESA_SHADER_COMPUTE) {
        /* inputs and outputs keep metal2vulkan's locations (VARYING_SLOT_VAR0 + n, FRAG_RESULT_DATA0 + n), which
         * is how the vertex and fragment stages of a pipeline meet */
@@ -1538,7 +1561,7 @@ index 118a3cb..542c0d6 100644
        nir_assign_io_var_locations(nir, nir_var_shader_in);
        nir_assign_io_var_locations(nir, nir_var_shader_out);
     }
-@@ -585,11 +722,25 @@ void
+@@ -585,11 +728,25 @@ void
  rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
  {
     uint32_t padded = align(MAX2(size, 16), 16);
@@ -1567,7 +1590,7 @@ index 118a3cb..542c0d6 100644
     FOREACH_STAGE (dev, st, si)
        dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, 0);
     pipe_resource_reference(&res, NULL);
-@@ -631,6 +782,70 @@ static enum pipe_format
+@@ -631,6 +788,70 @@ static enum pipe_format
  mtl_format(uint32_t f)
  {
     switch (f) {
@@ -1638,7 +1661,7 @@ index 118a3cb..542c0d6 100644
     case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
     case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
     case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
-@@ -656,6 +871,24 @@ mtl_format(uint32_t f)
+@@ -656,6 +877,24 @@ mtl_format(uint32_t f)
     }
  }
  
@@ -1663,7 +1686,7 @@ index 118a3cb..542c0d6 100644
  uint32_t
  rg_format_bytes(uint32_t f)
  {
-@@ -675,9 +908,13 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
+@@ -675,9 +914,13 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
     templ.width0 = width;
     templ.height0 = height;
     templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
@@ -1679,7 +1702,7 @@ index 118a3cb..542c0d6 100644
     templ.usage = PIPE_USAGE_DEFAULT;
     if (samples > 1) {
        templ.nr_samples = samples;
-@@ -729,6 +966,15 @@ rg_texture_over_buffer(rg_device *dev, rg_buffer *buf, uint32_t mtl_pixel_format
+@@ -729,6 +972,15 @@ rg_texture_over_buffer(rg_device *dev, rg_buffer *buf, uint32_t mtl_pixel_format
        templ.bind |= PIPE_BIND_RENDER_TARGET;
     if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind & ~PIPE_BIND_LINEAR))
        return NULL;
@@ -1695,7 +1718,7 @@ index 118a3cb..542c0d6 100644
     struct pipe_resource *res = relish_fd_texture_over_buffer(dev->screen, buf->res, &templ, (uint32_t)offset,
                                                                bytes_per_row);
     if (!res) {
-@@ -750,6 +996,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
+@@ -750,6 +1002,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
        return;
     for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
        pipe_sampler_view_release_ptr(&tex->views[i]);
@@ -1704,7 +1727,7 @@ index 118a3cb..542c0d6 100644
     pipe_resource_reference(&tex->res, NULL);
     free(tex);
  }
-@@ -872,9 +1120,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
+@@ -872,9 +1126,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
     free(smp);
  }
  
@@ -1757,7 +1780,7 @@ index 118a3cb..542c0d6 100644
     unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
     if (!tex->views[slot]) {
        struct pipe_sampler_view templ;
-@@ -937,6 +1228,8 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
+@@ -937,6 +1234,8 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
  struct rg_shader {
     mesa_shader_stage stage;
     void *cso;
@@ -1766,7 +1789,7 @@ index 118a3cb..542c0d6 100644
  };
  
  rg_shader *
-@@ -948,9 +1241,12 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
+@@ -948,9 +1247,12 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
     if (!nir)
        return NULL;
     dev->screen->finalize_nir(dev->screen, nir, true);
@@ -1779,7 +1802,7 @@ index 118a3cb..542c0d6 100644
     sh->cso = st == MESA_SHADER_VERTEX ? dev->ctx->create_vs_state(dev->ctx, &state)
                                        : dev->ctx->create_fs_state(dev->ctx, &state);
     if (!sh->cso) {
-@@ -1124,12 +1420,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+@@ -1124,12 +1426,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
  #define RG_WINDING_FLIP 0
  #endif
  
@@ -1796,7 +1819,7 @@ index 118a3cb..542c0d6 100644
        struct pipe_rasterizer_state rs = {0};
        /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
         * .5, the first vertex provoking */
-@@ -1150,9 +1445,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+@@ -1150,9 +1451,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
        rs.point_quad_rasterization = 1;
        rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
        rs.multisample = ms;
@@ -1864,7 +1887,7 @@ index 118a3cb..542c0d6 100644
  }
  
  void
-@@ -1244,6 +1595,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+@@ -1244,6 +1601,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
     rg_set_blend_color(dev, zero);
     rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
     rg_set_scissor(dev, 0, 0, fb.width, fb.height);
@@ -1872,7 +1895,7 @@ index 118a3cb..542c0d6 100644
     rg_set_raster(dev, 0, 0, 0, 0);
     rg_bind_dsa(dev, NULL);
     /* each color attachment its own clear color: one clear per attachment */
-@@ -1297,6 +1649,20 @@ static enum pipe_format
+@@ -1297,6 +1655,20 @@ static enum pipe_format
  vk_vertex_format(uint32_t f)
  {
     switch (f) {
@@ -1893,7 +1916,7 @@ index 118a3cb..542c0d6 100644
     case 9: return PIPE_FORMAT_R8_UNORM;
     case 10: return PIPE_FORMAT_R8_SNORM;
     case 13: return PIPE_FORMAT_R8_UINT;
-@@ -1354,17 +1720,58 @@ attr_by_location(const void *a, const void *b)
+@@ -1354,17 +1726,58 @@ attr_by_location(const void *a, const void *b)
     return (int)x->location - (int)y->location;
  }
  
@@ -1953,7 +1976,7 @@ index 118a3cb..542c0d6 100644
        enum pipe_format pf = vk_vertex_format(sorted[i].vk_format);
        if (pf == PIPE_FORMAT_NONE) {
           fprintf(stderr, "relish_gallium: vertex format %u (VkFormat) not mapped\n", sorted[i].vk_format);
-@@ -1409,11 +1816,18 @@ rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
+@@ -1409,11 +1822,18 @@ rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
           vb[i].buffer.resource = vbs[i].buffer->res;
           vb[i].buffer_offset = (unsigned)vbs[i].offset;
        } else if (vbs[i].bytes && vbs[i].size) {
@@ -1976,7 +1999,7 @@ index 118a3cb..542c0d6 100644
        }
     }
     dev->ctx->set_vertex_buffers(dev->ctx, count, vb); /* gallium takes its own references */
-@@ -1426,6 +1840,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
+@@ -1426,6 +1846,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
  {
     dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
     dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
@@ -1984,7 +2007,7 @@ index 118a3cb..542c0d6 100644
     dev->ctx->bind_blend_state(dev->ctx, rs->blend);
     dev->ctx->bind_vertex_elements_state(dev->ctx, velems ? velems->cso : dev->velems);
  }
-@@ -1447,6 +1862,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
+@@ -1447,6 +1868,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
     if (rg_debug())
        fprintf(stderr, "rg: draw mode %u first %u count %u instances %u stages 0x%x\n", mode, first_vertex, vertex_count,
                instance_count, dev->stages);
@@ -1993,7 +2016,7 @@ index 118a3cb..542c0d6 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
  }
  
-@@ -1469,6 +1886,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
+@@ -1469,6 +1892,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
     ind.stride = stride;
     ind.draw_count = draw_count;
     struct pipe_draw_start_count_bias draw = {0};
@@ -2002,7 +2025,7 @@ index 118a3cb..542c0d6 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, &ind, &draw, 1);
  }
  
-@@ -1487,6 +1906,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
+@@ -1487,6 +1912,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
     info.index_bounds_valid = false;
     info.max_index = ~0u;
     struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};

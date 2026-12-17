@@ -1,0 +1,29 @@
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -335,6 +335,12 @@
+ {
+    struct hash_table *errors = NULL;
+    va_list ap;
++   /* ios-sweet (relish-metal, 0020): the message on stderr too, whatever MESA_LOG says */
++   va_start(ap, format);
++   fprintf(stderr, "ir3: compile error: ");
++   vfprintf(stderr, format, ap);
++   fprintf(stderr, "\n");
++   va_end(ap);
+    va_start(ap, format);
+    if (ctx->cur_instr) {
+       errors = _mesa_hash_table_create(NULL, _mesa_hash_pointer,
+@@ -348,7 +354,11 @@
+    nir_log_shader_annotated(ctx->s, errors);
+    ralloc_free(errors);
+    ctx->error = true;
+-   UNREACHABLE("");
++   /* ios-sweet (relish-metal, 0020): upstream ends here with UNREACHABLE(""), undefined behaviour in a release build: a
++    * shader ir3 cannot compile (a compute kernel with threadgroup memory, userland/metal2/test/cstest) spun its compile
++    * thread forever. The function is NORETURN: abort, with the message above on stderr.
++    */
++   abort();
+ }
+ 
+ static struct ir3_instruction *
