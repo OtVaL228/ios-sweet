@@ -52,9 +52,18 @@ index f993668..22357f4 100644
      pub fn rg_set_vertex_buffers(dev: *mut rg_device, count: u32, vbs: *const rg_vb);
      pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..1c19dbc 100644
+index 7a0234e..07afb66 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
+@@ -29,7 +29,7 @@ use metal2vulkan::bind::{
+ pub use metal2vulkan::bind::SamplerDescriptor;
+ pub use metal2vulkan::metal as mtl;
+ use metal2vulkan::metal::sampler::OpaqueBlackBorder;
+-use metal2vulkan::cache::SpecializationKey;
++use metal2vulkan::cache::{SpecializationKey, VariantKey};
+ use metal2vulkan::device::{Device as M2vDevice, DeviceDescription, DevicePolicy};
+ use metal2vulkan::library::Library as M2vLibrary;
+ use metal2vulkan::pipeline::{ComputePipeline as M2vPipeline, ComputePipelineDescriptor, SlotClass, Stage, StageSource};
 @@ -68,6 +68,52 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
          let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
          p.optimal_tiling |= f;
@@ -108,7 +117,48 @@ index 7a0234e..1c19dbc 100644
      // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
      let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
      for p in d.formats.formats.values_mut() {
-@@ -231,6 +277,8 @@ impl Texture {
+@@ -159,12 +205,28 @@ impl Device {
+ 
+     /// `newComputePipelineStateWithFunction:` for a function with its constant values.
+     pub fn new_compute_pipeline_state_with(&self, function: FunctionDescriptor) -> Result<ComputePipelineState> {
+-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function));
++        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.clone()));
+         let pipeline = self.0.m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
++        compute_state_from(&self.0, function, pipeline, VariantKey::new())
++    }
++}
++
++/// ios-sweet: a ComputePipelineState over a compiled metal2vulkan pipeline (the kernel itself, or one of its variants)
++fn compute_state_from(
++    dev: &Rc<DeviceInner>,
++    function: FunctionDescriptor,
++    pipeline: M2vPipeline,
++    key: VariantKey,
++) -> Result<ComputePipelineState> {
++    {
+         let push_size = pipeline.layout.push_constants.iter().map(|r| r.offset + r.size).max().unwrap_or(0);
+         let entry = CString::new(pipeline.stage.entry_point.to_string())?;
+         Ok(ComputePipelineState(Rc::new(PipelineInner {
+-            dev: self.0.clone(),
++            dev: dev.clone(),
++            function,
++            key,
++            variants: RefCell::new(HashMap::new()),
++            routes: RefCell::new(HashMap::new()),
+             spirv: pipeline.stage.spirv.to_vec(),
+             entry,
+             push_size,
+@@ -172,7 +234,9 @@ impl Device {
+             plans: RefCell::new(HashMap::new()),
+         })))
+     }
++}
+ 
++impl Device {
+     /// `newTextureWithDescriptor:` (private storage: contents through `replace_region` / `get_bytes`).
+     pub fn new_texture(&self, desc: &TextureDescriptor) -> Result<Texture> {
+         let bpp = unsafe { rg_format_bytes(desc.pixel_format) };
+@@ -231,6 +295,8 @@ impl Texture {
                  TextureType::D2Array => mtl::TextureType::Type2DArray,
                  TextureType::D3 => mtl::TextureType::Type3D,
                  TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
@@ -117,7 +167,7 @@ index 7a0234e..1c19dbc 100644
              },
              mtl::PixelFormat::try_from(desc.pixel_format)?,
          );
-@@ -238,7 +286,7 @@ impl Texture {
+@@ -238,7 +304,7 @@ impl Texture {
          facts.array_length = desc.array_length.max(1);
          facts.mipmap_level_count = desc.mipmap_level_count.max(1);
          facts.sample_count = desc.sample_count.max(1);
@@ -126,7 +176,7 @@ index 7a0234e..1c19dbc 100644
      }
  }
  
-@@ -252,6 +300,42 @@ impl Library {
+@@ -252,6 +318,42 @@ impl Library {
      pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
          self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
      }
@@ -169,7 +219,7 @@ index 7a0234e..1c19dbc 100644
      /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
      pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
          let mut d = FunctionDescriptor::new(self.inner.function(name)?);
-@@ -339,6 +423,10 @@ pub enum TextureType {
+@@ -339,6 +441,10 @@ pub enum TextureType {
      D2Array = 1,
      D3 = 2,
      D2Multisample = 3,
@@ -180,7 +230,7 @@ index 7a0234e..1c19dbc 100644
  }
  
  /// MTLTextureUsage bits
-@@ -425,6 +513,8 @@ struct TextureInner {
+@@ -425,6 +531,8 @@ struct TextureInner {
      facts: TextureFacts,
      /// a texture over a buffer keeps it
      _backing: Option<Buffer>,
@@ -189,7 +239,7 @@ index 7a0234e..1c19dbc 100644
  }
  
  impl Drop for TextureInner {
-@@ -449,6 +539,37 @@ struct SamplerCso {
+@@ -449,6 +557,37 @@ struct SamplerCso {
      raw: *mut rg_sampler,
  }
  
@@ -227,7 +277,7 @@ index 7a0234e..1c19dbc 100644
  impl Drop for SamplerCso {
      fn drop(&mut self) {
          unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
-@@ -484,7 +605,10 @@ impl SamplerState {
+@@ -484,7 +623,10 @@ impl SamplerState {
              compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
              border_color: v.border_color.as_raw(),
              reduction: v.reduction.as_raw(),
@@ -239,7 +289,7 @@ index 7a0234e..1c19dbc 100644
          };
          let raw = unsafe { rg_sampler_create(self.0.dev.raw, &d) };
          if raw.is_null() {
-@@ -504,9 +628,23 @@ enum Source {
+@@ -504,9 +646,23 @@ enum Source {
      Image { slot: u32, level: u32 },
      Sampler { slot: u32, key: SamplerKey },
      Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
@@ -263,7 +313,7 @@ index 7a0234e..1c19dbc 100644
      /// The buffer a texture over a buffer was made on.
      pub fn backing(&self) -> Option<&Buffer> {
          self.0._backing.as_ref()
-@@ -522,6 +660,17 @@ impl Texture {
+@@ -522,6 +678,17 @@ impl Texture {
          self.0.bytes_per_pixel
      }
  
@@ -281,7 +331,7 @@ index 7a0234e..1c19dbc 100644
      /// The size of mip `level` (width, height, depth).
      pub fn level_size(&self, level: u32) -> [u32; 3] {
          let d = &self.0.desc;
-@@ -532,7 +681,11 @@ impl Texture {
+@@ -532,7 +699,11 @@ impl Texture {
      fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
          let d = &self.0.desc;
          let s = self.level_size(level);
@@ -294,7 +344,7 @@ index 7a0234e..1c19dbc 100644
          if level >= d.mipmap_level_count.max(1) || slice >= slices {
              return Err(format!("level {level} / slice {slice} out of range").into());
          }
-@@ -547,9 +700,7 @@ impl Texture {
+@@ -547,9 +718,7 @@ impl Texture {
      /// `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`
      pub fn replace_region(&self, region: Region, level: u32, slice: u32, bytes: &[u8], bytes_per_row: u32, bytes_per_image: u32) -> Result<()> {
          self.check(level, slice, &region)?;
@@ -305,7 +355,7 @@ index 7a0234e..1c19dbc 100644
          if (bytes.len() as u64) < need {
              return Err(format!("{} bytes given, the region needs {need}", bytes.len()).into());
          }
-@@ -572,9 +723,7 @@ impl Texture {
+@@ -572,9 +741,7 @@ impl Texture {
      /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:`
      pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u32, bytes_per_image: u32, region: Region, level: u32, slice: u32) -> Result<()> {
          self.check(level, slice, &region)?;
@@ -316,16 +366,70 @@ index 7a0234e..1c19dbc 100644
          if (bytes.len() as u64) < need {
              return Err(format!("{} bytes of room, the region needs {need}", bytes.len()).into());
          }
-@@ -637,7 +786,7 @@ impl ComputePipelineState {
-         if !plan.variant.is_empty() {
-             return Err("this binding shape needs a pipeline variant (not handled yet)".into());
+@@ -618,6 +785,12 @@ impl Drop for ComputeState {
+ 
+ struct PipelineInner {
+     dev: Rc<DeviceInner>,
++    /// ios-sweet (2026-12-17, AegirPoster): the kernel function and the variant this pipeline was compiled as, its
++    /// variants by key, and the binding shapes a variant dispatches
++    function: FunctionDescriptor,
++    key: VariantKey,
++    variants: RefCell<HashMap<VariantKey, ComputePipelineState>>,
++    routes: RefCell<HashMap<BindShape, ComputePipelineState>>,
+     pipeline: M2vPipeline,
+     spirv: Vec<u32>,
+     entry: CString,
+@@ -629,15 +802,44 @@ struct PipelineInner {
+ pub struct ComputePipelineState(Rc<PipelineInner>);
+ 
+ impl ComputePipelineState {
+-    fn plan_for(&self, shape: &BindShape) -> Result<Rc<PlanEntry>> {
++    /// ios-sweet: the pipeline that dispatches `shape` (this one, or the variant its plan asks for, compiled as
++    /// metal2vulkan's runtime does: the function under the key's lowering inputs) and its plan
++    fn resolve(&self, shape: &BindShape) -> Result<(ComputePipelineState, Rc<PlanEntry>)> {
+         if let Some(p) = self.0.plans.borrow().get(shape) {
+-            return Ok(p.clone());
++            return Ok((self.clone(), p.clone()));
++        }
++        let routed = self.0.routes.borrow().get(shape).cloned();
++        if let Some(v) = routed {
++            return v.resolve(shape);
+         }
+         let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+-        if !plan.variant.is_empty() {
+-            return Err("this binding shape needs a pipeline variant (not handled yet)".into());
++        if plan.variant == self.0.key {
++            return Ok((self.clone(), self.plan_for(shape, plan)?));
++        }
++        if !self.0.key.is_empty() {
++            return Err(format!("a compute pipeline variant asks for another variant: {:?}", plan.variant).into());
          }
 -        let (bindings, staged) = plan_bindings(&plan)?;
++        let existing = self.0.variants.borrow().get(&plan.variant).cloned();
++        let variant = match existing {
++            Some(v) => v,
++            None => {
++                let dev = &self.0.dev;
++                let inputs = plan.variant.lowering_inputs(Stage::Kernel);
++                let compiled = dev.m2v.compile_function(&self.0.function, &inputs, &Budget::standard())?;
++                let descriptor = ComputePipelineDescriptor::new(StageSource::Compiled(compiled));
++                let pipeline = dev.m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
++                let v = compute_state_from(dev, self.0.function.clone(), pipeline, plan.variant.clone())?;
++                self.0.variants.borrow_mut().insert(plan.variant.clone(), v.clone());
++                v
++            }
++        };
++        let out = variant.resolve(shape)?;
++        self.0.routes.borrow_mut().insert(shape.clone(), variant);
++        Ok(out)
++    }
++
++    fn plan_for(&self, shape: &BindShape, plan: metal2vulkan::bind::BindingPlan) -> Result<Rc<PlanEntry>> {
 +        let (bindings, staged) = plan_bindings(&plan, &self.0.pipeline.layout, &self.0.dev)?;
          let sources = staged.into_iter().map(|(_, src)| src).collect();
          let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
-@@ -680,7 +829,8 @@ impl ComputePipelineState {
+@@ -680,7 +882,8 @@ impl ComputePipelineState {
  }
  
  /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
@@ -335,7 +439,7 @@ index 7a0234e..1c19dbc 100644
      let (mut bindings, mut sources) = (Vec::new(), Vec::new());
          // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
          // numbering, so a combined image sampler takes the same index in both), shader images
-@@ -690,8 +840,41 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -690,8 +893,41 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
              *n - 1
          };
          let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
@@ -377,7 +481,7 @@ index 7a0234e..1c19dbc 100644
              let stage = match &w.source {
                  WriteSource::Buffer { slot, .. }
                  | WriteSource::InlineBytes { slot, .. }
-@@ -711,7 +894,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -711,7 +947,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
                  }
                  WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
@@ -386,7 +490,7 @@ index 7a0234e..1c19dbc 100644
                  }
                  WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
                      RG_BIND_SAMPLER,
-@@ -729,11 +912,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -729,11 +965,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      next(&mut tex),
                      Source::Combined {
                          tex: ts.index,
@@ -409,7 +513,17 @@ index 7a0234e..1c19dbc 100644
                  _ => return Err(not_yet()),
              };
              bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-@@ -1131,6 +1324,8 @@ fn apply_texture_binding(
+@@ -896,7 +1142,8 @@ struct EncState {
+     /// bumped by every bind that can change the plan or the instantiation (not by new setBytes contents)
+     gen: u64,
+     shape: Option<(u64, BindShape)>,
+-    plan: Option<(u64, *const PipelineInner, Rc<PlanEntry>)>,
++    /// (bind generation, the pipeline set, its plan, the pipeline that runs it: the set one or its variant)
++    plan: Option<(u64, *const PipelineInner, Rc<PlanEntry>, ComputePipelineState)>,
+     last: Option<LastDispatch>,
+     /// held, so a bound compute state outlives its pipeline while gallium has it bound
+     applied_state: Option<Rc<ComputeState>>,
+@@ -1131,6 +1378,8 @@ fn apply_texture_binding(
          let (view, smp) = match source {
              Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
              Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
@@ -418,7 +532,38 @@ index 7a0234e..1c19dbc 100644
              Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
              Source::Image { slot, level } => {
                  let t = texture(*slot)?;
-@@ -1346,6 +1541,11 @@ impl BlitCommandEncoder<'_> {
+@@ -1174,23 +1423,23 @@ impl EncState {
+     }
+ 
+     fn dispatch(&mut self, dev: *mut rg_device, grid: [u32; 3], tpg: [u32; 3], threads: bool) -> Result<()> {
+-        let pso = self.pso.clone().ok_or("dispatch without a compute pipeline state")?;
++        let base = self.pso.clone().ok_or("dispatch without a compute pipeline state")?;
+ 
+         // the plan: memoized per shape, the shape recomputed only after a bind
+         let cached = match &self.plan {
+-            Some((g, p, e)) if *g == self.gen && std::ptr::eq(*p, Rc::as_ptr(&pso.0)) => Some(e.clone()),
++            Some((g, p, e, v)) if *g == self.gen && std::ptr::eq(*p, Rc::as_ptr(&base.0)) => Some((e.clone(), v.clone())),
+             _ => None,
+         };
+-        let plan = match cached {
+-            Some(e) => e,
++        let (plan, pso) = match cached {
++            Some(c) => c,
+             None => {
+                 if self.shape.as_ref().map(|s| s.0) != Some(self.gen) {
+                     let shape = self.state().shape();
+                     self.shape = Some((self.gen, shape));
+                 }
+-                let entry = pso.plan_for(&self.shape.as_ref().unwrap().1)?;
+-                self.plan = Some((self.gen, Rc::as_ptr(&pso.0), entry.clone()));
+-                entry
++                let (pso, entry) = base.resolve(&self.shape.as_ref().unwrap().1)?;
++                self.plan = Some((self.gen, Rc::as_ptr(&base.0), entry.clone(), pso.clone()));
++                (entry, pso)
+             }
+         };
+ 
+@@ -1346,6 +1595,11 @@ impl BlitCommandEncoder<'_> {
          unsafe { rg_copy_buffer(self.cb.dev.0.raw, src.0.raw, src_offset, dst.0.raw, dst_offset, size) }
      }
  

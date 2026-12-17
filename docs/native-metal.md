@@ -277,6 +277,13 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   elements. A variant asking for yet another one is still refused. AegirPoster: no failed command buffers; the Earth
   draws (user), with some stutter when waking.
 
+- 2026-12-17, compute pipeline variants too (AegirPoster: one command buffer failed on "this binding shape needs a
+  pipeline variant"): ComputePipelineState::resolve compiles the kernel under the key's lowering inputs
+  (VariantKey::lowering_inputs(Kernel), compile_function, then compile_compute_pipeline of the compiled stage, as
+  metal2vulkan-runtime's Variant::compile), cached by key and shape; the dispatch runs the variant. No AegirPoster
+  failures since. Waking to the astronomy wallpaper still stutters (kernel FB log: 0.5-1.2 s gaps, 20-28 swaps/s in the
+  animation); backboardd's render thread is ~3/4 waiting then (tsample), AegirPoster uses little CPU: not CPU-bound.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
