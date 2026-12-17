@@ -284,6 +284,14 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   failures since. Waking to the astronomy wallpaper still stutters (kernel FB log: 0.5-1.2 s gaps, 20-28 swaps/s in the
   animation); backboardd's render thread is ~3/4 waiting then (tsample), AegirPoster uses little CPU: not CPU-bound.
 
+- 2026-12-17, the astronomy wallpaper's wake stutter: with backboardd, SpringBoard and the wallpaper on the bridge it was
+  "much smoother"; the wallpaper alone back on relish-metal stuttered again. /var/local/mtl2-trace-time (every 2 s while
+  it exists: command buffers, mean and longest commit-to-complete) for AegirPoster, 3 passes / 5 draws a frame:
+  bridge ~47 per 2 s, 78 ms; relish-metal ~27, 165 ms; relish-metal all-sysmem (new /var/local/relish-fd-debug-<proc>,
+  FD_MESA_DEBUG for one process) the same 170 ms, so not GMEM. relish-metal's profile had no ShaderFloat16, so
+  metal2vulkan widened Metal's half math to 32 bits; with it (ir3 runs 16-bit ALU, Turnip's shaderFloat16): ~40 per
+  2 s, 110 ms, "smoother" (user). Tests unchanged.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR

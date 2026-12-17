@@ -219,6 +219,19 @@ for fn, ret in (('nmb_encoder_end', 'return f(a0);'), ('nmb_encoder_discard', 'f
 DL_OLD = '    relish = dlopen(path, RTLD_NOW | RTLD_LOCAL);'
 assert DL_OLD in c
 c = c.replace(DL_OLD, '    if (access("/var/local/relish-metal-sysmem", F_OK) == 0) setenv("FD_MESA_DEBUG", "sysmem", 0);\n' + DL_OLD, 1)
+# 2026-12-17 (the astronomy wallpaper twice as slow on the GPU as on the bridge): /var/local/relish-fd-debug-<proc> holds
+# FD_MESA_DEBUG for that process (freedreno's debug flags, e.g. "sysmem", "gmem", "noubwc", "nolrz")
+FD_PER_PROC = r"""    {
+        char fdp[256], fdv[128] = {0};
+        snprintf(fdp, sizeof fdp, "/var/local/relish-fd-debug-%s", getprogname());
+        FILE *fdf = fopen(fdp, "r");
+        if (fdf) {
+            if (fgets(fdv, sizeof fdv, fdf)) { fdv[strcspn(fdv, "\r\n")] = 0; if (fdv[0]) setenv("FD_MESA_DEBUG", fdv, 1); }
+            fclose(fdf);
+        }
+    }
+"""
+c = c.replace(DL_OLD, FD_PER_PROC + DL_OLD, 1)
 # 2026-12-17 (backboardd on relish-metal waited on shader compiles every start, ir3_get_shader in its render thread):
 # Mesa's disk cache of compiled shaders (relish-gpu built with -Dshader-cache=enabled) in the process's own place: SweetMetal2's
 # /var/local/m2v-cache/<proc> when writable (it makes it), else the app's caches directory.

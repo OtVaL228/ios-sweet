@@ -1624,6 +1624,23 @@ static std::atomic<uint64_t> gPresentQueued{0},gPresentShown{0},gPresentDropped{
   static std::atomic<uint32_t> said{0};
   if(said++<20)NBLOG(@"native-metal: command buffer #%u failed: %@",self.commitIndex,self.error.localizedDescription);
  }
+ // /var/local/mtl2-trace-time (2026-12-17, the astronomy wallpaper stuttering on relish-metal only): every 2 s while the
+ // file exists, this process's command buffers: count, mean and longest commit-to-complete, with their passes and draws
+ if(self.committedUs && !self.failedLocally){
+  static std::atomic<uint64_t> n{0},sum{0},longest{0},draws{0},passes{0},since{0},checked{0};static std::atomic<int> on{0};
+  const uint64_t now=nowUs(),took=now-self.committedUs;
+  if(now-checked.load()>1000000){checked=now;on=access("/var/local/mtl2-trace-time",F_OK)==0;}
+  if(on.load()){
+   n++;sum+=took;draws+=encodedWork.draws;passes+=encodedWork.passes;
+   uint64_t seen=longest.load();while(took>seen && !longest.compare_exchange_weak(seen,took)){}
+   if(!since.load())since=now;
+   if(now-since.load()>2000000){
+    const uint64_t k=n.exchange(0),s=sum.exchange(0),l=longest.exchange(0),d=draws.exchange(0),ps=passes.exchange(0);since=now;
+    if(k)NBLOG(@"native-metal: trace time: %llu command buffers in 2 s, commit to complete mean %.1f ms, longest %.1f ms, %llu passes %llu draws",
+     (unsigned long long)k,s/1e3/k,l/1e3,(unsigned long long)ps,(unsigned long long)d);
+   }
+  }
+ }
  if(self.committedUs && !self.failedLocally && nowUs()-self.committedUs>1500000){
   static std::atomic<uint32_t> slow{0};
   NSArray *tags;@synchronized(self){tags=[_pipelinesUsed array];}
