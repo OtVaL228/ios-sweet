@@ -257,6 +257,13 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   Notes, Settings, Calculator, Clock, Files, Camera, Stocks all open and work; Photos (MobileSlideShow), Notes,
   Spotlight and Maps made relish-metal devices, the others none (CoreAnimation only, drawn by backboardd).
 
+- 2026-12-17, SpringBoard on relish-metal too ("-SpringBoard" dropped from both lists): home screen, lock screen,
+  wallpapers, app switcher, Notification Center, Control Center, folders and search work, no artifacts (user). Left
+  in the logs: AegirPoster (the astronomy wallpaper) asks for ASTC 6x6/10x10 sRGB and 6x6 (190, 198, 208: relish-metal
+  has 4x4 only) and has command buffers failing on "this binding shape needs a render pipeline variant"; PosterBoard
+  "surface texture refused: plane 0 of 0"; SpringBoard's 788x1706 RGBA16F ('RGhA') surface, rows 6304 bytes, refused;
+  SpringBoard asks for a heap (nmb_heap_new missing).
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
