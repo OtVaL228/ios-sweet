@@ -207,6 +207,22 @@ for fn, ret in (('nmb_encoder_end', 'return f(a0);'), ('nmb_encoder_discard', 'f
 DL_OLD = '    relish = dlopen(path, RTLD_NOW | RTLD_LOCAL);'
 assert DL_OLD in c
 c = c.replace(DL_OLD, '    if (access("/var/local/relish-metal-sysmem", F_OK) == 0) setenv("FD_MESA_DEBUG", "sysmem", 0);\n' + DL_OLD, 1)
+# 2026-12-17 (backboardd on relish-metal waited on shader compiles every start, ir3_get_shader in its render thread):
+# Mesa's disk cache of compiled shaders (relish-gpu built with -Dshader-cache=enabled) in the process's own place: SweetMetal2's
+# /var/local/m2v-cache/<proc> when writable (it makes it), else the app's caches directory.
+CACHE = r"""    {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof dir, "/var/local/m2v-cache/%s", getprogname());
+        if (access(dir, W_OK) != 0) {
+            char base[PATH_MAX - 16];
+            if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof base)) snprintf(dir, sizeof dir, "%sm2v", base);
+        }
+        strlcat(dir, "/mesa", sizeof dir);
+        mkdir(dir, 0700);
+        setenv("MESA_SHADER_CACHE_DIR", dir, 0);
+    }
+"""
+c = c.replace(DL_OLD, CACHE + DL_OLD, 1)
 # ios-sweet (2026-12-16, backboardd on relish-metal): a crash guard, for backboardd only. It counts each start on relish-metal
 # (the rest of this note); the
 # start in /var/local/relish-guard/<name>; one that has run 60 s on it sets the count back to 0. After three starts that

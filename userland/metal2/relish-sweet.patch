@@ -1,3 +1,16 @@
+diff --git a/build-m2.sh b/build-m2.sh
+index 2c98ae1..7bebc61 100644
+--- a/build-m2.sh
++++ b/build-m2.sh
+@@ -83,7 +83,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
+ 		-Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+ 		-Dllvm=disabled -Dxmlconfig=disabled -Dtools= -Dbuild-tests=false -Dvideo-codecs= \
+ 		-Dvulkan-layers= -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled \
+-		-Dshader-cache=disabled -Dperfetto=false $BTYPE -Dwrap_mode=nodownload
++		-Dshader-cache=enabled -Dperfetto=false $BTYPE -Dwrap_mode=nodownload
+ fi
+ TARGETS=${TARGETS:-relish-m2test relish-m3run relish-galliumbench}
+ for t in $TARGETS; do
 diff --git a/metal/src/ffi.rs b/metal/src/ffi.rs
 index f993668..4f5eac0 100644
 --- a/metal/src/ffi.rs
@@ -29,7 +42,7 @@ index f993668..4f5eac0 100644
      pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
      pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
-index 7a0234e..94bb4e9 100644
+index 7a0234e..8a7b6ea 100644
 --- a/metal/src/lib.rs
 +++ b/metal/src/lib.rs
 @@ -68,6 +68,51 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
@@ -93,6 +106,15 @@ index 7a0234e..94bb4e9 100644
              },
              mtl::PixelFormat::try_from(desc.pixel_format)?,
          );
+@@ -238,7 +285,7 @@ impl Texture {
+         facts.array_length = desc.array_length.max(1);
+         facts.mipmap_level_count = desc.mipmap_level_count.max(1);
+         facts.sample_count = desc.sample_count.max(1);
+-        Ok(Texture(Rc::new(TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing })))
++        Ok(Texture(Rc::new(TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, surface: Cell::new(false) })))
+     }
+ }
+ 
 @@ -252,6 +299,42 @@ impl Library {
      pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
          self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
@@ -147,7 +169,16 @@ index 7a0234e..94bb4e9 100644
  }
  
  /// MTLTextureUsage bits
-@@ -449,6 +536,37 @@ struct SamplerCso {
+@@ -425,6 +512,8 @@ struct TextureInner {
+     facts: TextureFacts,
+     /// a texture over a buffer keeps it
+     _backing: Option<Buffer>,
++    /// ios-sweet: over an IOSurface (nmb_texture_new_on_buffer's flag): the frontend keeps its CPU caches in step
++    surface: Cell<bool>,
+ }
+ 
+ impl Drop for TextureInner {
+@@ -449,6 +538,37 @@ struct SamplerCso {
      raw: *mut rg_sampler,
  }
  
@@ -185,7 +216,7 @@ index 7a0234e..94bb4e9 100644
  impl Drop for SamplerCso {
      fn drop(&mut self) {
          unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
-@@ -484,7 +602,10 @@ impl SamplerState {
+@@ -484,7 +604,10 @@ impl SamplerState {
              compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
              border_color: v.border_color.as_raw(),
              reduction: v.reduction.as_raw(),
@@ -197,7 +228,7 @@ index 7a0234e..94bb4e9 100644
          };
          let raw = unsafe { rg_sampler_create(self.0.dev.raw, &d) };
          if raw.is_null() {
-@@ -504,6 +625,12 @@ enum Source {
+@@ -504,9 +627,23 @@ enum Source {
      Image { slot: u32, level: u32 },
      Sampler { slot: u32, key: SamplerKey },
      Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
@@ -210,7 +241,18 @@ index 7a0234e..94bb4e9 100644
  }
  
  impl Texture {
-@@ -522,6 +649,17 @@ impl Texture {
++    /// ios-sweet: marks a texture over an IOSurface (see TextureInner::surface).
++    pub fn mark_surface(&self) {
++        self.0.surface.set(true);
++    }
++    pub fn is_surface(&self) -> bool {
++        self.0.surface.get()
++    }
++
+     /// The buffer a texture over a buffer was made on.
+     pub fn backing(&self) -> Option<&Buffer> {
+         self.0._backing.as_ref()
+@@ -522,6 +659,17 @@ impl Texture {
          self.0.bytes_per_pixel
      }
  
@@ -228,7 +270,7 @@ index 7a0234e..94bb4e9 100644
      /// The size of mip `level` (width, height, depth).
      pub fn level_size(&self, level: u32) -> [u32; 3] {
          let d = &self.0.desc;
-@@ -532,7 +670,11 @@ impl Texture {
+@@ -532,7 +680,11 @@ impl Texture {
      fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
          let d = &self.0.desc;
          let s = self.level_size(level);
@@ -241,7 +283,7 @@ index 7a0234e..94bb4e9 100644
          if level >= d.mipmap_level_count.max(1) || slice >= slices {
              return Err(format!("level {level} / slice {slice} out of range").into());
          }
-@@ -547,9 +689,7 @@ impl Texture {
+@@ -547,9 +699,7 @@ impl Texture {
      /// `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`
      pub fn replace_region(&self, region: Region, level: u32, slice: u32, bytes: &[u8], bytes_per_row: u32, bytes_per_image: u32) -> Result<()> {
          self.check(level, slice, &region)?;
@@ -252,7 +294,7 @@ index 7a0234e..94bb4e9 100644
          if (bytes.len() as u64) < need {
              return Err(format!("{} bytes given, the region needs {need}", bytes.len()).into());
          }
-@@ -572,9 +712,7 @@ impl Texture {
+@@ -572,9 +722,7 @@ impl Texture {
      /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:`
      pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u32, bytes_per_image: u32, region: Region, level: u32, slice: u32) -> Result<()> {
          self.check(level, slice, &region)?;
@@ -263,7 +305,7 @@ index 7a0234e..94bb4e9 100644
          if (bytes.len() as u64) < need {
              return Err(format!("{} bytes of room, the region needs {need}", bytes.len()).into());
          }
-@@ -637,7 +775,7 @@ impl ComputePipelineState {
+@@ -637,7 +785,7 @@ impl ComputePipelineState {
          if !plan.variant.is_empty() {
              return Err("this binding shape needs a pipeline variant (not handled yet)".into());
          }
@@ -272,7 +314,7 @@ index 7a0234e..94bb4e9 100644
          let sources = staged.into_iter().map(|(_, src)| src).collect();
          let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
-@@ -680,7 +818,8 @@ impl ComputePipelineState {
+@@ -680,7 +828,8 @@ impl ComputePipelineState {
  }
  
  /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
@@ -282,7 +324,7 @@ index 7a0234e..94bb4e9 100644
      let (mut bindings, mut sources) = (Vec::new(), Vec::new());
          // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
          // numbering, so a combined image sampler takes the same index in both), shader images
-@@ -690,8 +829,41 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -690,8 +839,41 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
              *n - 1
          };
          let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
@@ -324,7 +366,7 @@ index 7a0234e..94bb4e9 100644
              let stage = match &w.source {
                  WriteSource::Buffer { slot, .. }
                  | WriteSource::InlineBytes { slot, .. }
-@@ -711,7 +883,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -711,7 +893,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
                  }
                  WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
@@ -333,7 +375,7 @@ index 7a0234e..94bb4e9 100644
                  }
                  WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
                      RG_BIND_SAMPLER,
-@@ -729,11 +901,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
+@@ -729,11 +911,21 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                      next(&mut tex),
                      Source::Combined {
                          tex: ts.index,
@@ -356,7 +398,7 @@ index 7a0234e..94bb4e9 100644
                  _ => return Err(not_yet()),
              };
              bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-@@ -1131,6 +1313,8 @@ fn apply_texture_binding(
+@@ -1131,6 +1323,8 @@ fn apply_texture_binding(
          let (view, smp) = match source {
              Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
              Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
@@ -365,7 +407,7 @@ index 7a0234e..94bb4e9 100644
              Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
              Source::Image { slot, level } => {
                  let t = texture(*slot)?;
-@@ -1346,6 +1530,11 @@ impl BlitCommandEncoder<'_> {
+@@ -1346,6 +1540,11 @@ impl BlitCommandEncoder<'_> {
          unsafe { rg_copy_buffer(self.cb.dev.0.raw, src.0.raw, src_offset, dst.0.raw, dst_offset, size) }
      }
  
@@ -378,7 +420,7 @@ index 7a0234e..94bb4e9 100644
      #[allow(clippy::too_many_arguments)]
      pub fn copy_from_texture(
 diff --git a/metal/src/nmb.rs b/metal/src/nmb.rs
-index 5845dc0..f33815d 100644
+index 5845dc0..e1e7f9f 100644
 --- a/metal/src/nmb.rs
 +++ b/metal/src/nmb.rs
 @@ -206,6 +206,8 @@ enum RenderCmd {
@@ -412,7 +454,24 @@ index 5845dc0..f33815d 100644
          t => return Err(format!("texture type {t} is not supported yet").into()),
      };
      // MTLTextureSwizzle: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha; identity is R G B A = 2 3 4 5
-@@ -554,6 +564,8 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
+@@ -519,12 +529,15 @@ pub unsafe extern "C" fn nmb_texture_new_on_buffer(
+     desc: *const NmbTextureDescriptor,
+     offset: u64,
+     bytes_per_row: u64,
+-    _iosurface: bool,
++    iosurface: bool,
+ ) -> *mut NmbTexture {
+     entry(std::ptr::null_mut(), || {
+         let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
+         let buf = &unsafe { obj(b, "buffer") }?.buf;
+         let tex = buf.new_texture(&desc, offset, bytes_per_row as u32)?;
++        if iosurface {
++            tex.mark_surface();
++        }
+         if debug() {
+             eprintln!("relish-nmb: texture {:#x} on buffer {:p}+{offset} rows {bytes_per_row}: format {} {}x{} usage {}", tex.id(),
+                       buf.contents(), desc.pixel_format, desc.width, desc.height, desc.usage);
+@@ -554,6 +567,8 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
              TextureType::D2Array => 3,
              TextureType::D2Multisample => 4,
              TextureType::D3 => 7,
@@ -421,7 +480,7 @@ index 5845dc0..f33815d 100644
          },
          format: d.pixel_format as u64,
          width: d.width as u64,
-@@ -642,6 +654,19 @@ pub unsafe extern "C" fn nmb_library_function_name(l: *const NmbLibrary, index:
+@@ -642,6 +657,19 @@ pub unsafe extern "C" fn nmb_library_function_name(l: *const NmbLibrary, index:
      })
  }
  
@@ -441,7 +500,7 @@ index 5845dc0..f33815d 100644
  fn function(lib: &Library, name: *const c_char, constants: FunctionConstantValues) -> Result<NmbFunction> {
      let name = unsafe { CStr::from_ptr(name.as_ref().ok_or("function name is null")?) }.to_str()?.to_string();
      let stage = lib.function_list().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| format!("no function {name}"))?;
-@@ -693,6 +718,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
+@@ -693,6 +721,41 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
  }
  
  /// MTLFunctionType: 1 vertex, 2 fragment, 3 kernel, 5 visible, 7 mesh, 8 object
@@ -483,7 +542,20 @@ index 5845dc0..f33815d 100644
  #[no_mangle]
  pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
      match unsafe { f.as_ref() }.map(|f| f.stage) {
-@@ -1180,6 +1240,15 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+@@ -1126,7 +1189,12 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+             }
+         }
+     };
++    // ios-sweet (2026-12-17, backboardd: 12 % of its render thread flushing 11 MB surfaces on every command buffer): a
++    // texture over an IOSurface is left to the frontend, which flushes a surface when its seed says the CPU wrote it
+     let mut tex = |t: &Texture, add: &mut dyn FnMut(&Buffer)| {
++        if t.is_surface() {
++            return;
++        }
+         if let Some(b) = t.backing() {
+             add(b);
+         }
+@@ -1180,6 +1248,15 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
                              tex(s, &mut add);
                              tex(d, &mut add);
                          }
@@ -499,7 +571,7 @@ index 5845dc0..f33815d 100644
                      }
                  }
              }
-@@ -1189,8 +1258,9 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+@@ -1189,8 +1266,9 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
  }
  
  fn flush_ranges(ranges: &[(usize, u64)]) {
@@ -510,7 +582,7 @@ index 5845dc0..f33815d 100644
      }
  }
  
-@@ -1233,6 +1303,8 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1233,6 +1311,8 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                                  }
                                  RenderCmd::StencilRef(f, b) => enc.set_stencil_reference_values(*f, *b),
                                  RenderCmd::BlendColor(c) => enc.set_blend_color(*c),
@@ -519,7 +591,7 @@ index 5845dc0..f33815d 100644
                                  RenderCmd::Draw(ty, start, count, inst, base) => enc.draw_primitives(*ty, *start, *count, *inst, *base),
                                  RenderCmd::DrawIndexed(ty, count, it, ib, off, inst, bv, bi) => {
                                      enc.draw_indexed_primitives(*ty, *count, *it, ib, *off, *inst, *bv, *bi)
-@@ -1253,6 +1325,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1253,6 +1333,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                  keep.push(Recorded::Render(pass, cmds));
              }
              Recorded::Blit(cmds) => {
@@ -527,7 +599,7 @@ index 5845dc0..f33815d 100644
                  let mut enc = cb.blit_command_encoder();
                  for c in &cmds {
                      match c {
-@@ -1261,9 +1334,30 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
+@@ -1261,9 +1342,30 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                          BlitCmd::CopyTexture(s, ss, sl, so, size, d, ds, dl, dorig) => {
                              enc.copy_from_texture(s, *ss, *sl, *so, *size, d, *ds, *dl, *dorig)
                          }
@@ -558,7 +630,7 @@ index 5845dc0..f33815d 100644
                  keep.push(Recorded::Blit(cmds));
              }
          }
-@@ -1470,6 +1564,10 @@ fn load(l: u64) -> LoadAction {
+@@ -1470,6 +1572,10 @@ fn load(l: u64) -> LoadAction {
      }
  }
  
@@ -569,7 +641,7 @@ index 5845dc0..f33815d 100644
  fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
      if !n.visibility.is_null() {
          return Err("visibility result buffers are not supported yet".into());
-@@ -1489,7 +1587,9 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
+@@ -1489,7 +1595,9 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
              texture: t.tex.clone(),
              level: a.level as u32,
              slice: (a.slice + a.depth_plane) as u32,
@@ -580,7 +652,7 @@ index 5845dc0..f33815d 100644
              clear_color: a.clear,
              resolve,
          }));
-@@ -1502,9 +1602,12 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
+@@ -1502,9 +1610,12 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
          texture: t.tex.clone(),
          level: a.level as u32,
          slice: a.slice as u32,
@@ -595,7 +667,7 @@ index 5845dc0..f33815d 100644
          clear_stencil: n.stencil.clear[0] as u32,
      });
      Ok(RenderPassDescriptor { colors, depth })
-@@ -1649,6 +1752,17 @@ fn render_cmds(e: *mut NmbEncoder) -> Result<&'static mut Vec<RenderCmd>> {
+@@ -1649,6 +1760,17 @@ fn render_cmds(e: *mut NmbEncoder) -> Result<&'static mut Vec<RenderCmd>> {
      }
  }
  
@@ -613,7 +685,7 @@ index 5845dc0..f33815d 100644
  fn blit_cmds(e: *mut NmbEncoder) -> Result<&'static mut Vec<BlitCmd>> {
      match &mut unsafe { obj_mut(e, "encoder") }?.kind {
          EncKind::Blit(c) => Ok(c),
-@@ -1778,16 +1892,65 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
+@@ -1778,16 +1900,65 @@ pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *cons
      })
  }
  
@@ -684,7 +756,7 @@ index 5845dc0..f33815d 100644
  /// The store actions: gallium always stores what a pass drew.
  #[no_mangle]
  pub unsafe extern "C" fn nmb_render_set_color_store_action(_e: *mut NmbEncoder, _action: u64, _index: u32) -> bool {
-@@ -1921,6 +2084,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
+@@ -1921,6 +2092,36 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
      })
  }
  
@@ -907,28 +979,32 @@ index ab736c4..43241b7 100644
                  let c = sampler(*smp)?.cso(*key)?;
                  unsafe {
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
-index 118a3cb..f08ce8e 100644
+index 118a3cb..a281d0a 100644
 --- a/src/gallium/relish_gallium.c
 +++ b/src/gallium/relish_gallium.c
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,8 @@
  #include "util/macros.h"
  #include "util/format/u_format.h"
  #include "util/u_inlines.h"
 +#include "util/u_gen_mipmap.h"
++#include "util/u_upload_mgr.h"
  #include "util/u_sampler.h"
  #include "util/u_math.h"
  #include "util/xmlconfig.h"
-@@ -41,6 +42,9 @@ static const driOptionDescription relish_driconf[] = {
+@@ -41,6 +43,12 @@ static const driOptionDescription relish_driconf[] = {
  struct rg_device {
     struct pipe_screen *screen;
     struct pipe_context *ctx;
 +   /* ios-sweet: the bound fragment shader reads the framebuffer: each of its draws waits for the earlier draws'
 +    * color writes (texture_barrier FRAMEBUFFER; fbtest2: a fetch after a draw that did not fetch read 0) */
 +   bool fs_fbfetch;
++   /* ios-sweet (2026-12-17, backboardd's render thread making a GPU buffer, a kernel call, for every setVertexBytes and
++    * setBytes): their bytes go into suballocations of one streaming buffer (u_upload_mgr) */
++   struct u_upload_mgr *upload;
     driOptionCache driconf_info, driconf;
     /* Constant-buffer bytes (setBytes, push constants) live here: freedreno reads a user buffer when it emits the
      * dispatch, so the pointer it holds stays valid until the slot is set again. */
-@@ -52,6 +56,12 @@ struct rg_device {
+@@ -52,6 +60,12 @@ struct rg_device {
     void *velems;
     void *dsa_off;
     void *rast[64];
@@ -941,7 +1017,7 @@ index 118a3cb..f08ce8e 100644
     /* the current render pass: its sample count (the rasterizer's multisample bit) and its resolves */
     uint32_t pass_samples;
     struct {
-@@ -100,6 +110,8 @@ struct rg_texture {
+@@ -100,6 +114,8 @@ struct rg_texture {
     uint32_t type;
     /* sampled views, made on first use: [0] every level, [1 + i] level i alone */
     struct pipe_sampler_view *views[1 + RG_MAX_VIEW_LEVELS];
@@ -950,7 +1026,27 @@ index 118a3cb..f08ce8e 100644
  };
  
  struct rg_sampler {
-@@ -141,6 +153,9 @@ rg_device_destroy(rg_device *dev)
+@@ -126,6 +142,10 @@ rg_device_create(void)
+       free(dev);
+       return NULL;
+    }
++   if (dev->ctx)
++      dev->upload = u_upload_create(dev->ctx, 1u << 20,
++                                    PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER,
++                                    PIPE_USAGE_STREAM, 0);
+    return dev;
+ }
+ 
+@@ -134,6 +154,8 @@ rg_device_destroy(rg_device *dev)
+ {
+    if (!dev)
+       return;
++   if (dev->upload)
++      u_upload_destroy(dev->upload);
+    if (dev->velems)
+       dev->ctx->delete_vertex_elements_state(dev->ctx, dev->velems);
+    if (dev->dsa_off)
+@@ -141,6 +163,9 @@ rg_device_destroy(rg_device *dev)
     for (unsigned i = 0; i < ARRAY_SIZE(dev->rast); i++)
        if (dev->rast[i])
           dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast[i]);
@@ -960,7 +1056,7 @@ index 118a3cb..f08ce8e 100644
     dev->ctx->destroy(dev->ctx);
     dev->screen->destroy(dev->screen);
     driDestroyOptionInfo(&dev->driconf_info);
-@@ -221,6 +236,32 @@ rg_cpu_cache_flush(const void *ptr, uint64_t size)
+@@ -221,6 +246,32 @@ rg_cpu_cache_flush(const void *ptr, uint64_t size)
     __asm__ volatile("dsb sy" ::: "memory");
  }
  
@@ -993,7 +1089,7 @@ index 118a3cb..f08ce8e 100644
  void *
  rg_buffer_contents(rg_buffer *buf)
  {
-@@ -250,6 +291,73 @@ struct lower_data {
+@@ -250,6 +301,73 @@ struct lower_data {
     bool failed;
  };
  
@@ -1067,7 +1163,7 @@ index 118a3cb..f08ce8e 100644
  /* vulkan_resource_index(set, binding, array) -> (gallium index + array, 0); reindex adds; load_vulkan_descriptor passes
   * the index through: what nir_lower_explicit_io's 32bit_index_offset format then reads as (block, offset) */
  static bool
-@@ -426,12 +534,19 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -426,12 +544,19 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
     NIR_PASS(_, nir, nir_lower_returns);
     NIR_PASS(_, nir, nir_inline_functions);
     nir_remove_non_entrypoints(nir);
@@ -1087,7 +1183,7 @@ index 118a3cb..f08ce8e 100644
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
     if (ld.failed) {
-@@ -465,6 +580,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -465,6 +590,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
        case RG_BIND_IMAGE:
           img = MAX2(img, bindings[i].index + 1);
           break;
@@ -1096,7 +1192,36 @@ index 118a3cb..f08ce8e 100644
        default:
           tex = MAX2(tex, bindings[i].index + 1);
           break;
-@@ -631,6 +748,43 @@ static enum pipe_format
+@@ -585,11 +712,25 @@ void
+ rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
+ {
+    uint32_t padded = align(MAX2(size, 16), 16);
+-   struct pipe_resource *res = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, padded);
++   struct pipe_resource *res = NULL;
++   unsigned at = 0;
++   if (dev->upload) {
++      /* ios-sweet: a suballocation of the streaming buffer, zero-padded (see rg_device.upload) */
++      void *map = NULL;
++      u_upload_alloc_ref(dev->upload, 0, padded, 64, &at, &res, &map);   /* res gains a ref, released below */
++      if (map) {
++         memcpy(map, bytes, size);
++         memset((uint8_t *)map + size, 0, padded - size);
++      }
++      u_upload_unmap(dev->upload);
++   } else {
++      res = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, padded);
++      if (res)
++         dev->ctx->buffer_subdata(dev->ctx, res, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, size, bytes);
++   }
+    if (!res)
+       return;
+-   dev->ctx->buffer_subdata(dev->ctx, res, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, size, bytes);
+-   struct pipe_shader_buffer sb = {.buffer = res, .buffer_offset = 0, .buffer_size = padded};
++   struct pipe_shader_buffer sb = {.buffer = res, .buffer_offset = at, .buffer_size = padded};
+    FOREACH_STAGE (dev, st, si)
+       dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, 0);
+    pipe_resource_reference(&res, NULL);
+@@ -631,6 +772,43 @@ static enum pipe_format
  mtl_format(uint32_t f)
  {
     switch (f) {
@@ -1140,7 +1265,7 @@ index 118a3cb..f08ce8e 100644
     case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
     case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
     case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
-@@ -656,6 +810,24 @@ mtl_format(uint32_t f)
+@@ -656,6 +834,24 @@ mtl_format(uint32_t f)
     }
  }
  
@@ -1165,7 +1290,7 @@ index 118a3cb..f08ce8e 100644
  uint32_t
  rg_format_bytes(uint32_t f)
  {
-@@ -675,9 +847,13 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
+@@ -675,9 +871,13 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
     templ.width0 = width;
     templ.height0 = height;
     templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
@@ -1181,7 +1306,7 @@ index 118a3cb..f08ce8e 100644
     templ.usage = PIPE_USAGE_DEFAULT;
     if (samples > 1) {
        templ.nr_samples = samples;
-@@ -750,6 +926,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
+@@ -750,6 +950,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
        return;
     for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
        pipe_sampler_view_release_ptr(&tex->views[i]);
@@ -1190,7 +1315,7 @@ index 118a3cb..f08ce8e 100644
     pipe_resource_reference(&tex->res, NULL);
     free(tex);
  }
-@@ -872,9 +1050,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
+@@ -872,9 +1074,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
     free(smp);
  }
  
@@ -1243,7 +1368,7 @@ index 118a3cb..f08ce8e 100644
     unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
     if (!tex->views[slot]) {
        struct pipe_sampler_view templ;
-@@ -937,6 +1158,7 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
+@@ -937,6 +1182,7 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
  struct rg_shader {
     mesa_shader_stage stage;
     void *cso;
@@ -1251,7 +1376,7 @@ index 118a3cb..f08ce8e 100644
  };
  
  rg_shader *
-@@ -948,9 +1170,11 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
+@@ -948,9 +1194,11 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
     if (!nir)
        return NULL;
     dev->screen->finalize_nir(dev->screen, nir, true);
@@ -1263,7 +1388,7 @@ index 118a3cb..f08ce8e 100644
     sh->cso = st == MESA_SHADER_VERTEX ? dev->ctx->create_vs_state(dev->ctx, &state)
                                        : dev->ctx->create_fs_state(dev->ctx, &state);
     if (!sh->cso) {
-@@ -1124,12 +1348,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+@@ -1124,12 +1372,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
  #define RG_WINDING_FLIP 0
  #endif
  
@@ -1280,7 +1405,7 @@ index 118a3cb..f08ce8e 100644
        struct pipe_rasterizer_state rs = {0};
        /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
         * .5, the first vertex provoking */
-@@ -1150,9 +1373,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+@@ -1150,9 +1397,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
        rs.point_quad_rasterization = 1;
        rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
        rs.multisample = ms;
@@ -1295,8 +1420,7 @@ index 118a3cb..f08ce8e 100644
 +         rs.offset_units_unscaled = 0;
 +      }
 +      *out = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
-    }
--   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
++   }
 +}
 +
 +static void
@@ -1310,7 +1434,8 @@ index 118a3cb..f08ce8e 100644
 +         raster_state(dev, key, a[0], a[1], a[2], a[3], ms, NULL, &dev->rast[key]);
 +      dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 +      return;
-+   }
+    }
+-   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 +   for (unsigned i = 0; i < 16; i++) {
 +      if (dev->rast_bias[i].state && dev->rast_bias[i].key == key && !memcmp(dev->rast_bias[i].bias, dev->bias, sizeof dev->bias)) {
 +         dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast_bias[i].state);
@@ -1348,7 +1473,7 @@ index 118a3cb..f08ce8e 100644
  }
  
  void
-@@ -1244,6 +1523,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+@@ -1244,6 +1547,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
     rg_set_blend_color(dev, zero);
     rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
     rg_set_scissor(dev, 0, 0, fb.width, fb.height);
@@ -1356,7 +1481,7 @@ index 118a3cb..f08ce8e 100644
     rg_set_raster(dev, 0, 0, 0, 0);
     rg_bind_dsa(dev, NULL);
     /* each color attachment its own clear color: one clear per attachment */
-@@ -1297,6 +1577,20 @@ static enum pipe_format
+@@ -1297,6 +1601,20 @@ static enum pipe_format
  vk_vertex_format(uint32_t f)
  {
     switch (f) {
@@ -1377,7 +1502,30 @@ index 118a3cb..f08ce8e 100644
     case 9: return PIPE_FORMAT_R8_UNORM;
     case 10: return PIPE_FORMAT_R8_SNORM;
     case 13: return PIPE_FORMAT_R8_UINT;
-@@ -1426,6 +1720,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
+@@ -1409,11 +1727,18 @@ rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
+          vb[i].buffer.resource = vbs[i].buffer->res;
+          vb[i].buffer_offset = (unsigned)vbs[i].offset;
+       } else if (vbs[i].bytes && vbs[i].size) {
+-         temps[i] = pipe_buffer_create(dev->screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, vbs[i].size);
+-         if (temps[i])
+-            dev->ctx->buffer_subdata(dev->ctx, temps[i], PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0,
+-                                     vbs[i].size, vbs[i].bytes);
++         unsigned at = 0;
++         if (dev->upload) {
++            u_upload_data_ref(dev->upload, 0, vbs[i].size, 64, vbs[i].bytes, &at, &temps[i]);
++            u_upload_unmap(dev->upload);
++         } else {
++            temps[i] = pipe_buffer_create(dev->screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, vbs[i].size);
++            if (temps[i])
++               dev->ctx->buffer_subdata(dev->ctx, temps[i], PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0,
++                                        vbs[i].size, vbs[i].bytes);
++         }
+          vb[i].buffer.resource = temps[i];
++         vb[i].buffer_offset = at;
+       }
+    }
+    dev->ctx->set_vertex_buffers(dev->ctx, count, vb); /* gallium takes its own references */
+@@ -1426,6 +1751,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
  {
     dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
     dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
@@ -1385,7 +1533,7 @@ index 118a3cb..f08ce8e 100644
     dev->ctx->bind_blend_state(dev->ctx, rs->blend);
     dev->ctx->bind_vertex_elements_state(dev->ctx, velems ? velems->cso : dev->velems);
  }
-@@ -1447,6 +1742,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
+@@ -1447,6 +1773,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
     if (rg_debug())
        fprintf(stderr, "rg: draw mode %u first %u count %u instances %u stages 0x%x\n", mode, first_vertex, vertex_count,
                instance_count, dev->stages);
@@ -1394,7 +1542,7 @@ index 118a3cb..f08ce8e 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
  }
  
-@@ -1469,6 +1766,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
+@@ -1469,6 +1797,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
     ind.stride = stride;
     ind.draw_count = draw_count;
     struct pipe_draw_start_count_bias draw = {0};
@@ -1403,7 +1551,7 @@ index 118a3cb..f08ce8e 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, &ind, &draw, 1);
  }
  
-@@ -1487,6 +1786,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
+@@ -1487,6 +1817,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
     info.index_bounds_valid = false;
     info.max_index = ~0u;
     struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};

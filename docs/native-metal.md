@@ -213,6 +213,25 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   rows freedreno refuses (render into a texture of ours, copy back), the CPU cost per frame (pipeline variants made
   while drawing), and why SpringBoard died.
 
+- 2026-12-17, backboardd on relish-metal, performance and capture:
+  - render targets over surface rows freedreno refuses (backboardd's 1125x2436 capture surface, rows 4512 bytes): the
+    frontend stages them too (stagedTextureOnBuffer: a texture of ours, the surface copied in for a pass that loads
+    it, a stage_copy kernel writing it back at the surface's rows when the command buffer commits; stagecopy.metal,
+    threadgroups 8x8 within relish-metal's 128). userland/metal2/test/rttest (rows of 432 bytes): right on both
+    drivers. Screenshots now come out (they were black).
+  - Mesa's disk cache of compiled shaders: relish-gpu builds with -Dshader-cache=enabled (build-m2.sh; an existing
+    build dir: meson configure -Dshader-cache=enabled, with the venv's python first in PATH), the dispatch sets
+    MESA_SHADER_CACHE_DIR to /var/local/m2v-cache/<proc>/mesa (the app's caches directory when that is not writable).
+    It caches ir3 only: metal2vulkan's translation and the NIR passes still run at every pipeline's first use
+    (backboardd's start: compile_stage 39 % of its render thread).
+  - relish-metal flushed every imported range at each command buffer, the 11 MB surfaces too (12 % of backboardd's
+    render thread): a texture over an IOSurface (nmb_texture_new_on_buffer's flag) is now left to the frontend, which
+    flushes a surface when its seed changed.
+  - setVertexBytes / setBytes made a GPU buffer (a kernel call) each: their bytes now go into suballocations of one
+    streaming buffer (u_upload_mgr, rg_device.upload).
+  User: "much smoother, as if 60 fps"; the kernel's 5 s lines: 40-59 swaps/s while used. Left: the keyboard's keys show
+  a second plate offset up and right (bridge: right); compile hitches on first use of an effect.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
