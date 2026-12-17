@@ -310,6 +310,13 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
     bridge and with no Metal at all for PosterBoard and the poster extensions, so not a Metal problem (their snapshot
     IOSurfaces never arrive).
 
+- 2026-12-17, heaps in relish-metal (SpringBoard: "heap refused: nmb_heap_new is not implemented yet"): nmb_heap_* make
+  each buffer and texture placed in a heap a resource of its own; the heap keeps its size, what was placed, and its
+  purgeable state (setPurgeableState answers the state before; KeepCurrent only asks). Metal's aliasing is left out (an
+  optimisation; no memory is saved). test/heaptest (heap buffers, a private heap texture through a buffer round trip,
+  sizes, purgeable state): PASS on both drivers. SpringBoard makes its heap; the system works (user). backboardd still
+  calls two stubs: nmb_texture_new_linear (the frontend falls back) and nmb_device_work_stats (statistics only).
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
