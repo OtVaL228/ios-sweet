@@ -317,6 +317,11 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   sizes, purgeable state): PASS on both drivers. SpringBoard makes its heap; the system works (user). backboardd still
   calls two stubs: nmb_texture_new_linear (the frontend falls back) and nmb_device_work_stats (statistics only).
 
+- 2026-12-17, no relish-metal stubs left in backboardd and SpringBoard: nmb_texture_new_linear makes a 2D linear
+  texture over its buffer (what the frontend fell back to; other types refused, the frontend's fallback and staging
+  still apply), nmb_device_work_stats answers false without the stub's warning (relish-metal keeps no counters).
+  Safari and Maps work (user).
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
