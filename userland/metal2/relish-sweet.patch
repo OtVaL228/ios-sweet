@@ -12,7 +12,7 @@ index 2c98ae1..7bebc61 100644
  TARGETS=${TARGETS:-relish-m2test relish-m3run relish-galliumbench}
  for t in $TARGETS; do
 diff --git a/metal/src/ffi.rs b/metal/src/ffi.rs
-index f993668..4f5eac0 100644
+index f993668..22357f4 100644
 --- a/metal/src/ffi.rs
 +++ b/metal/src/ffi.rs
 @@ -40,6 +40,7 @@ pub const RG_BIND_TEXTURE: u32 = 1;
@@ -41,6 +41,16 @@ index f993668..4f5eac0 100644
      pub fn rg_dsa_create(dev: *mut rg_device, desc: *const rg_dsa_desc) -> *mut rg_dsa;
      pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
      pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
+@@ -340,7 +345,9 @@ extern "C" {
+         nattrs: u32,
+         bindings: *const rg_vertex_binding,
+         nbindings: u32,
++        vs_inputs: u32,
+     ) -> *mut rg_velems;
++    pub fn rg_shader_inputs(sh: *const rg_shader) -> u32;
+     pub fn rg_velems_destroy(dev: *mut rg_device, ve: *mut rg_velems);
+     pub fn rg_set_vertex_buffers(dev: *mut rg_device, count: u32, vbs: *const rg_vb);
+     pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);
 diff --git a/metal/src/lib.rs b/metal/src/lib.rs
 index 7a0234e..8a7b6ea 100644
 --- a/metal/src/lib.rs
@@ -923,7 +933,7 @@ index 8aca506..519aecb 100644
  pub unsafe extern "C" fn nmb_command_buffer_diagnostic_id(_a0: *mut c_void) -> u64 {
      missing("nmb_command_buffer_diagnostic_id");
 diff --git a/metal/src/render.rs b/metal/src/render.rs
-index ab736c4..43241b7 100644
+index ab736c4..02aeeb7 100644
 --- a/metal/src/render.rs
 +++ b/metal/src/render.rs
 @@ -230,7 +230,10 @@ impl Device {
@@ -938,7 +948,41 @@ index ab736c4..43241b7 100644
          }
          let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
          Ok(RenderPipelineState(Rc::new(RenderInner {
-@@ -290,7 +293,7 @@ impl RenderPipelineState {
+@@ -248,11 +251,14 @@ impl Device {
+ 
+ impl RenderPipelineState {
+     /// The vertex element state for these per-binding strides (binding order); null without vertex input.
+-    fn velems_for(&self, strides: Vec<u32>) -> Result<*mut rg_velems> {
++    fn velems_for(&self, strides: Vec<u32>, vs_inputs: u32) -> Result<*mut rg_velems> {
+         let vi = &self.0.pipeline.vertex_input;
+         if vi.attributes.is_empty() {
+             return Ok(std::ptr::null_mut());
+         }
++        // ios-sweet: the key is the strides and the vertex shader's input locations (rg_velems_create)
++        let mut strides = strides;
++        strides.push(vs_inputs);
+         if let Some(v) = self.0.velems.borrow().get(&strides) {
+             return Ok(*v);
+         }
+@@ -264,7 +270,7 @@ impl RenderPipelineState {
+         let bindings: Vec<rg_vertex_binding> = vi
+             .bindings
+             .iter()
+-            .zip(&strides)
++            .zip(&strides[..strides.len() - 1])
+             .map(|(b, &stride)| rg_vertex_binding {
+                 binding: b.binding,
+                 stride,
+@@ -273,7 +279,7 @@ impl RenderPipelineState {
+             })
+             .collect();
+         let v = unsafe {
+-            rg_velems_create(self.0.dev.raw, attrs.as_ptr(), attrs.len() as u32, bindings.as_ptr(), bindings.len() as u32)
++            rg_velems_create(self.0.dev.raw, attrs.as_ptr(), attrs.len() as u32, bindings.as_ptr(), bindings.len() as u32, vs_inputs)
+         };
+         if v.is_null() {
+             return Err("gallium could not make the vertex element state".into());
+@@ -290,7 +296,7 @@ impl RenderPipelineState {
          if !plan.variant.is_empty() {
              return Err("this binding shape needs a render pipeline variant (not handled yet)".into());
          }
@@ -947,7 +991,7 @@ index ab736c4..43241b7 100644
          let entry = Rc::new(RenderPlan { plan, bindings, sources, shaders: RefCell::new(HashMap::new()) });
          self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
          Ok(entry)
-@@ -684,6 +687,10 @@ impl RenderCommandEncoder<'_> {
+@@ -684,6 +690,10 @@ impl RenderCommandEncoder<'_> {
      pub fn set_triangle_fill_lines(&mut self, lines: bool) {
          self.raster(2, lines as u32)
      }
@@ -958,7 +1002,25 @@ index ab736c4..43241b7 100644
      /// `setDepthClipMode:` (false: clip, true: clamp)
      pub fn set_depth_clamp(&mut self, clamp: bool) {
          self.raster(3, clamp as u32)
-@@ -958,6 +965,19 @@ impl RenderCommandEncoder<'_> {
+@@ -829,7 +839,8 @@ impl RenderCommandEncoder<'_> {
+                 VertexStride::PerBind => cmds.vertex_strides.iter().find(|(n, _)| *n == b.binding).map(|(_, s)| *s).unwrap_or(0),
+             })
+             .collect();
+-        let velems = pso.velems_for(strides)?;
++        let shaders = pso.shaders_for(&plan)?;
++        let velems = pso.velems_for(strides, unsafe { rg_shader_inputs(shaders.vs) })?;
+         if !plan.plan.vertex_buffers.is_empty() {
+             let count = plan.plan.vertex_buffers.iter().map(|v| v.binding + 1).max().unwrap_or(0) as usize;
+             let mut vbs = vec![rg_vb { buffer: std::ptr::null_mut(), offset: 0, bytes: std::ptr::null(), size: 0 }; count];
+@@ -879,7 +890,6 @@ impl RenderCommandEncoder<'_> {
+             }
+             _ => return Err("this draw form is not handled yet".into()),
+         };
+-        let shaders = pso.shaders_for(&plan)?;
+ 
+         // bindings (both stages' gallium slots: a binding's index is the same in either shader)
+         for (i, b) in plan.bindings.iter().enumerate() {
+@@ -958,6 +968,19 @@ impl RenderCommandEncoder<'_> {
                  let c = sampler(*slot)?.cso(*key)?;
                  unsafe { rg_set_sampler(dev, b.index, c.raw) };
              }
@@ -979,7 +1041,7 @@ index ab736c4..43241b7 100644
                  let c = sampler(*smp)?.cso(*key)?;
                  unsafe {
 diff --git a/src/gallium/relish_gallium.c b/src/gallium/relish_gallium.c
-index 118a3cb..a281d0a 100644
+index 118a3cb..5b6b954 100644
 --- a/src/gallium/relish_gallium.c
 +++ b/src/gallium/relish_gallium.c
 @@ -20,6 +20,8 @@
@@ -991,20 +1053,21 @@ index 118a3cb..a281d0a 100644
  #include "util/u_sampler.h"
  #include "util/u_math.h"
  #include "util/xmlconfig.h"
-@@ -41,6 +43,12 @@ static const driOptionDescription relish_driconf[] = {
+@@ -41,6 +43,13 @@ static const driOptionDescription relish_driconf[] = {
  struct rg_device {
     struct pipe_screen *screen;
     struct pipe_context *ctx;
 +   /* ios-sweet: the bound fragment shader reads the framebuffer: each of its draws waits for the earlier draws'
 +    * color writes (texture_barrier FRAMEBUFFER; fbtest2: a fetch after a draw that did not fetch read 0) */
 +   bool fs_fbfetch;
++   uint32_t vs_inputs;   /* ios-sweet: compile_nir's last vertex shader's input locations, for rg_shader_create */
 +   /* ios-sweet (2026-12-17, backboardd's render thread making a GPU buffer, a kernel call, for every setVertexBytes and
 +    * setBytes): their bytes go into suballocations of one streaming buffer (u_upload_mgr) */
 +   struct u_upload_mgr *upload;
     driOptionCache driconf_info, driconf;
     /* Constant-buffer bytes (setBytes, push constants) live here: freedreno reads a user buffer when it emits the
      * dispatch, so the pointer it holds stays valid until the slot is set again. */
-@@ -52,6 +60,12 @@ struct rg_device {
+@@ -52,6 +61,12 @@ struct rg_device {
     void *velems;
     void *dsa_off;
     void *rast[64];
@@ -1017,7 +1080,7 @@ index 118a3cb..a281d0a 100644
     /* the current render pass: its sample count (the rasterizer's multisample bit) and its resolves */
     uint32_t pass_samples;
     struct {
-@@ -100,6 +114,8 @@ struct rg_texture {
+@@ -100,6 +115,8 @@ struct rg_texture {
     uint32_t type;
     /* sampled views, made on first use: [0] every level, [1 + i] level i alone */
     struct pipe_sampler_view *views[1 + RG_MAX_VIEW_LEVELS];
@@ -1026,7 +1089,7 @@ index 118a3cb..a281d0a 100644
  };
  
  struct rg_sampler {
-@@ -126,6 +142,10 @@ rg_device_create(void)
+@@ -126,6 +143,10 @@ rg_device_create(void)
        free(dev);
        return NULL;
     }
@@ -1037,7 +1100,7 @@ index 118a3cb..a281d0a 100644
     return dev;
  }
  
-@@ -134,6 +154,8 @@ rg_device_destroy(rg_device *dev)
+@@ -134,6 +155,8 @@ rg_device_destroy(rg_device *dev)
  {
     if (!dev)
        return;
@@ -1046,7 +1109,7 @@ index 118a3cb..a281d0a 100644
     if (dev->velems)
        dev->ctx->delete_vertex_elements_state(dev->ctx, dev->velems);
     if (dev->dsa_off)
-@@ -141,6 +163,9 @@ rg_device_destroy(rg_device *dev)
+@@ -141,6 +164,9 @@ rg_device_destroy(rg_device *dev)
     for (unsigned i = 0; i < ARRAY_SIZE(dev->rast); i++)
        if (dev->rast[i])
           dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast[i]);
@@ -1056,7 +1119,7 @@ index 118a3cb..a281d0a 100644
     dev->ctx->destroy(dev->ctx);
     dev->screen->destroy(dev->screen);
     driDestroyOptionInfo(&dev->driconf_info);
-@@ -221,6 +246,32 @@ rg_cpu_cache_flush(const void *ptr, uint64_t size)
+@@ -221,6 +247,32 @@ rg_cpu_cache_flush(const void *ptr, uint64_t size)
     __asm__ volatile("dsb sy" ::: "memory");
  }
  
@@ -1089,7 +1152,7 @@ index 118a3cb..a281d0a 100644
  void *
  rg_buffer_contents(rg_buffer *buf)
  {
-@@ -250,6 +301,73 @@ struct lower_data {
+@@ -250,6 +302,73 @@ struct lower_data {
     bool failed;
  };
  
@@ -1163,7 +1226,7 @@ index 118a3cb..a281d0a 100644
  /* vulkan_resource_index(set, binding, array) -> (gallium index + array, 0); reindex adds; load_vulkan_descriptor passes
   * the index through: what nir_lower_explicit_io's 32bit_index_offset format then reads as (block, offset) */
  static bool
-@@ -426,12 +544,19 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -426,12 +545,19 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
     NIR_PASS(_, nir, nir_lower_returns);
     NIR_PASS(_, nir, nir_inline_functions);
     nir_remove_non_entrypoints(nir);
@@ -1183,7 +1246,7 @@ index 118a3cb..a281d0a 100644
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
     if (ld.failed) {
-@@ -465,6 +590,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+@@ -465,6 +591,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
        case RG_BIND_IMAGE:
           img = MAX2(img, bindings[i].index + 1);
           break;
@@ -1192,7 +1255,23 @@ index 118a3cb..a281d0a 100644
        default:
           tex = MAX2(tex, bindings[i].index + 1);
           break;
-@@ -585,11 +712,25 @@ void
+@@ -477,6 +605,15 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
+    if (stage != MESA_SHADER_COMPUTE) {
+       /* inputs and outputs keep metal2vulkan's locations (VARYING_SLOT_VAR0 + n, FRAG_RESULT_DATA0 + n), which
+        * is how the vertex and fragment stages of a pipeline meet */
++      if (stage == MESA_SHADER_VERTEX) {
++         uint32_t mask = 0;
++         nir_foreach_shader_in_variable (var, nir) {
++            const int l = var->data.location - VERT_ATTRIB_GENERIC0;
++            if (l >= 0 && l < 31)
++               mask |= 1u << l;
++         }
++         dev->vs_inputs = mask;
++      }
+       nir_assign_io_var_locations(nir, nir_var_shader_in);
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+    }
+@@ -585,11 +722,25 @@ void
  rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
  {
     uint32_t padded = align(MAX2(size, 16), 16);
@@ -1221,7 +1300,7 @@ index 118a3cb..a281d0a 100644
     FOREACH_STAGE (dev, st, si)
        dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, 0);
     pipe_resource_reference(&res, NULL);
-@@ -631,6 +772,43 @@ static enum pipe_format
+@@ -631,6 +782,43 @@ static enum pipe_format
  mtl_format(uint32_t f)
  {
     switch (f) {
@@ -1265,7 +1344,7 @@ index 118a3cb..a281d0a 100644
     case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
     case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
     case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
-@@ -656,6 +834,24 @@ mtl_format(uint32_t f)
+@@ -656,6 +844,24 @@ mtl_format(uint32_t f)
     }
  }
  
@@ -1290,7 +1369,7 @@ index 118a3cb..a281d0a 100644
  uint32_t
  rg_format_bytes(uint32_t f)
  {
-@@ -675,9 +871,13 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
+@@ -675,9 +881,13 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
     templ.width0 = width;
     templ.height0 = height;
     templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
@@ -1306,7 +1385,23 @@ index 118a3cb..a281d0a 100644
     templ.usage = PIPE_USAGE_DEFAULT;
     if (samples > 1) {
        templ.nr_samples = samples;
-@@ -750,6 +950,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
+@@ -729,6 +939,15 @@ rg_texture_over_buffer(rg_device *dev, rg_buffer *buf, uint32_t mtl_pixel_format
+       templ.bind |= PIPE_BIND_RENDER_TARGET;
+    if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind & ~PIPE_BIND_LINEAR))
+       return NULL;
++   /* ios-sweet (2026-12-17, backboardd's keyboard: the keys' plate mask, A8 1125x699 at an offset of 4146 in its
++    * buffer, drawn ~50 texels to the right): a6xx's texture base address (TEX_CONST_4/5) keeps 64-byte units, so a
++    * texture over a buffer at another offset read from the offset rounded down. Refused here: the frontend then stages
++    * it (a texture of its own, filled from the buffer). userland/metal2/test/a8test A8_OFF=4146. */
++   if (offset & 63) {
++      if (rg_debug())
++         fprintf(stderr, "rg: texture over buffer at offset %llu (not 64-byte aligned) refused\n", (unsigned long long)offset);
++      return NULL;
++   }
+    struct pipe_resource *res = relish_fd_texture_over_buffer(dev->screen, buf->res, &templ, (uint32_t)offset,
+                                                               bytes_per_row);
+    if (!res) {
+@@ -750,6 +969,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
        return;
     for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
        pipe_sampler_view_release_ptr(&tex->views[i]);
@@ -1315,7 +1410,7 @@ index 118a3cb..a281d0a 100644
     pipe_resource_reference(&tex->res, NULL);
     free(tex);
  }
-@@ -872,9 +1074,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
+@@ -872,9 +1093,52 @@ rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
     free(smp);
  }
  
@@ -1368,15 +1463,16 @@ index 118a3cb..a281d0a 100644
     unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
     if (!tex->views[slot]) {
        struct pipe_sampler_view templ;
-@@ -937,6 +1182,7 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
+@@ -937,6 +1201,8 @@ rg_bind_stages(rg_device *dev, uint32_t mask)
  struct rg_shader {
     mesa_shader_stage stage;
     void *cso;
 +   bool fbfetch;   /* ios-sweet: reads the framebuffer (lower_subpass_load) */
++   uint32_t inputs; /* ios-sweet: a vertex shader's input locations (bit n: location n), see rg_velems_create */
  };
  
  rg_shader *
-@@ -948,9 +1194,11 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
+@@ -948,9 +1214,12 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
     if (!nir)
        return NULL;
     dev->screen->finalize_nir(dev->screen, nir, true);
@@ -1385,10 +1481,11 @@ index 118a3cb..a281d0a 100644
     rg_shader *sh = calloc(1, sizeof(*sh));
     sh->stage = st;
 +   sh->fbfetch = fbfetch;
++   sh->inputs = st == MESA_SHADER_VERTEX ? dev->vs_inputs : 0;
     sh->cso = st == MESA_SHADER_VERTEX ? dev->ctx->create_vs_state(dev->ctx, &state)
                                        : dev->ctx->create_fs_state(dev->ctx, &state);
     if (!sh->cso) {
-@@ -1124,12 +1372,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
+@@ -1124,12 +1393,11 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
  #define RG_WINDING_FLIP 0
  #endif
  
@@ -1405,7 +1502,7 @@ index 118a3cb..a281d0a 100644
        struct pipe_rasterizer_state rs = {0};
        /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
         * .5, the first vertex provoking */
-@@ -1150,9 +1397,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
+@@ -1150,9 +1418,65 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
        rs.point_quad_rasterization = 1;
        rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
        rs.multisample = ms;
@@ -1420,7 +1517,8 @@ index 118a3cb..a281d0a 100644
 +         rs.offset_units_unscaled = 0;
 +      }
 +      *out = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
-+   }
+    }
+-   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 +}
 +
 +static void
@@ -1434,8 +1532,7 @@ index 118a3cb..a281d0a 100644
 +         raster_state(dev, key, a[0], a[1], a[2], a[3], ms, NULL, &dev->rast[key]);
 +      dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 +      return;
-    }
--   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
++   }
 +   for (unsigned i = 0; i < 16; i++) {
 +      if (dev->rast_bias[i].state && dev->rast_bias[i].key == key && !memcmp(dev->rast_bias[i].bias, dev->bias, sizeof dev->bias)) {
 +         dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast_bias[i].state);
@@ -1473,7 +1570,7 @@ index 118a3cb..a281d0a 100644
  }
  
  void
-@@ -1244,6 +1547,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
+@@ -1244,6 +1568,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
     rg_set_blend_color(dev, zero);
     rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
     rg_set_scissor(dev, 0, 0, fb.width, fb.height);
@@ -1481,7 +1578,7 @@ index 118a3cb..a281d0a 100644
     rg_set_raster(dev, 0, 0, 0, 0);
     rg_bind_dsa(dev, NULL);
     /* each color attachment its own clear color: one clear per attachment */
-@@ -1297,6 +1601,20 @@ static enum pipe_format
+@@ -1297,6 +1622,20 @@ static enum pipe_format
  vk_vertex_format(uint32_t f)
  {
     switch (f) {
@@ -1502,7 +1599,67 @@ index 118a3cb..a281d0a 100644
     case 9: return PIPE_FORMAT_R8_UNORM;
     case 10: return PIPE_FORMAT_R8_SNORM;
     case 13: return PIPE_FORMAT_R8_UINT;
-@@ -1409,11 +1727,18 @@ rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
+@@ -1354,17 +1693,58 @@ attr_by_location(const void *a, const void *b)
+    return (int)x->location - (int)y->location;
+ }
+ 
++uint32_t
++rg_shader_inputs(const rg_shader *sh)
++{
++   return sh ? sh->inputs : 0;
++}
++
++/* ios-sweet (2026-12-17, backboardd's keyboard: every key's plate drawn a second time, half a key to the right): the
++ * vertex shader's inputs get consecutive driver locations (compile_nir), and freedreno feeds input n from vertex
++ * element n. CoreAnimation makes fixed_vert_lph_spc with a descriptor of position and color only (attributes 0 and 3)
++ * while the shader reads 0 to 3: the color went into input 1 (texture coordinates) and inputs 2 and 3 got nothing.
++ * With the shader's input locations (vs_inputs), there is one element per shader input in location order; a location
++ * the descriptor leaves out reads vertex buffer slot 31, never bound (fd6 sizes unbound slots 0): zeros, as on Apple's
++ * GPUs (userland/metal2/test/matest). Attributes the shader does not read are left out. */
++#define RG_ZERO_VB 31
+ rg_velems *
+ rg_velems_create(rg_device *dev, const rg_vertex_attr *attrs, uint32_t nattrs, const rg_vertex_binding *bindings,
+-                 uint32_t nbindings)
++                 uint32_t nbindings, uint32_t vs_inputs)
+ {
+    if (nattrs > PIPE_MAX_ATTRIBS)
+       return NULL;
+    rg_vertex_attr sorted[PIPE_MAX_ATTRIBS];
+    memcpy(sorted, attrs, nattrs * sizeof(*attrs));
+    qsort(sorted, nattrs, sizeof(*sorted), attr_by_location);
++   uint32_t missing[PIPE_MAX_ATTRIBS];
++   if (vs_inputs) {
++      uint32_t n = 0;
++      u_foreach_bit (loc, vs_inputs) {
++         uint32_t k = 0;
++         while (k < nattrs && attrs[k].location != loc)
++            k++;
++         if (k < nattrs) {
++            sorted[n] = attrs[k];
++            missing[n] = 0;
++         } else {
++            sorted[n] = (rg_vertex_attr){.location = loc};
++            missing[n] = 1;
++         }
++         n++;
++      }
++      nattrs = n;
++   } else {
++      memset(missing, 0, sizeof(missing));
++   }
+    struct pipe_vertex_element ve[PIPE_MAX_ATTRIBS] = {0};
+    for (uint32_t i = 0; i < nattrs; i++) {
++      if (missing[i]) {
++         ve[i].src_offset = 0;
++         ve[i].vertex_buffer_index = RG_ZERO_VB;
++         ve[i].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
++         ve[i].src_stride = 0;
++         continue;
++      }
+       enum pipe_format pf = vk_vertex_format(sorted[i].vk_format);
+       if (pf == PIPE_FORMAT_NONE) {
+          fprintf(stderr, "relish_gallium: vertex format %u (VkFormat) not mapped\n", sorted[i].vk_format);
+@@ -1409,11 +1789,18 @@ rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
           vb[i].buffer.resource = vbs[i].buffer->res;
           vb[i].buffer_offset = (unsigned)vbs[i].offset;
        } else if (vbs[i].bytes && vbs[i].size) {
@@ -1525,7 +1682,7 @@ index 118a3cb..a281d0a 100644
        }
     }
     dev->ctx->set_vertex_buffers(dev->ctx, count, vb); /* gallium takes its own references */
-@@ -1426,6 +1751,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
+@@ -1426,6 +1813,7 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
  {
     dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
     dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
@@ -1533,7 +1690,7 @@ index 118a3cb..a281d0a 100644
     dev->ctx->bind_blend_state(dev->ctx, rs->blend);
     dev->ctx->bind_vertex_elements_state(dev->ctx, velems ? velems->cso : dev->velems);
  }
-@@ -1447,6 +1773,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
+@@ -1447,6 +1835,8 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
     if (rg_debug())
        fprintf(stderr, "rg: draw mode %u first %u count %u instances %u stages 0x%x\n", mode, first_vertex, vertex_count,
                instance_count, dev->stages);
@@ -1542,7 +1699,7 @@ index 118a3cb..a281d0a 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
  }
  
-@@ -1469,6 +1797,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
+@@ -1469,6 +1859,8 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
     ind.stride = stride;
     ind.draw_count = draw_count;
     struct pipe_draw_start_count_bias draw = {0};
@@ -1551,7 +1708,7 @@ index 118a3cb..a281d0a 100644
     dev->ctx->draw_vbo(dev->ctx, &info, 0, &ind, &draw, 1);
  }
  
-@@ -1487,6 +1817,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
+@@ -1487,6 +1879,8 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
     info.index_bounds_valid = false;
     info.max_index = ~0u;
     struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};
@@ -1561,7 +1718,7 @@ index 118a3cb..a281d0a 100644
  }
  
 diff --git a/src/gallium/relish_gallium.h b/src/gallium/relish_gallium.h
-index 7649573..6406132 100644
+index 7649573..eb982f1 100644
 --- a/src/gallium/relish_gallium.h
 +++ b/src/gallium/relish_gallium.h
 @@ -19,7 +19,7 @@ typedef struct rg_fence rg_fence;
@@ -1603,3 +1760,15 @@ index 7649573..6406132 100644
  
  /* A render pass: one color attachment (may be NULL), an optional depth/stencil attachment; each cleared or not.
   * Sets the viewport and scissor to the whole pass and the default rasterizer and depth/stencil state. */
+@@ -206,8 +215,10 @@ typedef struct rg_vertex_binding {
+    uint32_t binding, stride, per_instance, divisor;
+ } rg_vertex_binding;
+ typedef struct rg_velems rg_velems;
++/* vs_inputs: the vertex shader's input locations (rg_shader_inputs); 0 keeps the descriptor's attributes as they are */
+ rg_velems *rg_velems_create(rg_device *dev, const rg_vertex_attr *attrs, uint32_t nattrs,
+-                            const rg_vertex_binding *bindings, uint32_t nbindings);
++                            const rg_vertex_binding *bindings, uint32_t nbindings, uint32_t vs_inputs);
++uint32_t rg_shader_inputs(const rg_shader *sh);
+ void rg_velems_destroy(rg_device *dev, rg_velems *ve);
+ /* vertex buffer slots 0..count-1: a buffer at an offset, or bytes (setVertexBytes) copied into a new buffer */
+ typedef struct rg_vb {

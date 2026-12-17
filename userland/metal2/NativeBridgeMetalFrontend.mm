@@ -971,13 +971,35 @@ static void waitForResource(id resource) {
 - (void)pushDebugGroup:(NSString *)s {(void)s;}
 - (void)popDebugGroup {}
 // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
+// the last buffers bound at indices 0..3 per stage on this thread, for /var/local/mtl2-trace-win's dumps
+static thread_local __unsafe_unretained id<MTLBuffer> tBound[3][4];
+static thread_local NSUInteger tBoundAt[3][4];
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+ if(stage<3 && index<4){tBound[stage][index]=buffer;tBoundAt[stage][index]=offset;}
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
+// /var/local/mtl2-dump-wide (2026-12-17, the keyboard's plates): the bytes behind a texture over a buffer at least 1000 texels wide,
+// as bound, written once per texture to /var/local/m2v-cache/dump-<w>x<h>-f<format>-r<row>-<n>.raw
+static void dumpWide(NBTexture *t) {
+ static int on=-1;if(on<0)on=access("/var/local/mtl2-dump-wide",F_OK)==0;
+ if(!on || t.descriptor.width<1000)return;
+ NBBuffer *b=t.buffer?t.buffer:objc_getAssociatedObject(t,"stageBuffer");
+ NSUInteger off=t.offset,row=t.rowBytes;
+ if(NSArray *at=objc_getAssociatedObject(t,"stageAt")){off=[at[0] unsignedIntegerValue];row=[at[1] unsignedIntegerValue];}
+ if(!b || !row || objc_getAssociatedObject(t,"dumped"))return;
+ objc_setAssociatedObject(t,"dumped",@YES,OBJC_ASSOCIATION_RETAIN);
+ static std::atomic<uint32_t> n{0};const uint32_t k=n++;if(k>=12)return;
+ const NSUInteger h=t.descriptor.height,len=MIN(row*h,b.length-MIN(off,b.length));
+ NSString *path=[NSString stringWithFormat:@"/var/local/m2v-cache/dump-%llux%llu-f%u-r%lu-%u.raw",(unsigned long long)t.descriptor.width,
+  (unsigned long long)h,(unsigned)t.descriptor.format,(unsigned long)row,k];
+ [[NSData dataWithBytes:(const uint8_t *)b.contents+off length:len] writeToFile:path atomically:NO];
+ NBLOG(@"native-metal: dumped %@",path);
+}
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+ if(texture)dumpWide((NBTexture *)texture);
  if(texture && objc_getAssociatedObject(texture,"yccLuma"))convertYCbCrBefore(_commandBuffer,(NBTexture *)texture);
  if(texture && objc_getAssociatedObject(texture,"stageBuffer"))copyStagedBefore(_commandBuffer,(NBTexture *)texture);
  if(texture)[_commandBuffer.resourceOwners addObject:texture];
@@ -999,6 +1021,7 @@ static void waitForResource(id resource) {
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+ if(stage<3 && index<4)tBoundAt[stage][index]=offset;
  [self check:nmb_encoder_set_buffer_offset(_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
 }
 @end
@@ -1037,6 +1060,49 @@ static void waitForResource(id resource) {
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
 @end
 
+// /var/local/mtl2-trace-win (2026-12-17, backboardd's keyboard plates drawn twice on relish-metal): while the file exists
+// (checked twice a second), up to 8000 lines of a window: passes, viewports, scissors, textures bound, bytes, draws and blits
+static bool traceWin(void) {
+ static std::atomic<uint64_t> next{0};static std::atomic<bool> on{false};static std::atomic<uint32_t> lines{0};
+ const uint64_t now=nowUs();
+ if(now>=next.load()){next=now+500000;const bool o=access("/var/local/mtl2-trace-win",F_OK)==0;if(o && !on.load())lines=0;on=o;}
+ return on.load() && lines++<60000;
+}
+static NSString *traceTex(id<MTLTexture> t) {
+ if(!t)return @"nil";
+ if(![(id)t isKindOfClass:[NBTexture class]])return [NSString stringWithFormat:@"foreign %@",NSStringFromClass([(id)t class])];
+ NBTexture *n=(NBTexture *)t;
+ return [NSString stringWithFormat:@"%p %lux%lu f%lu%s%s%s%s",n,(unsigned long)t.width,(unsigned long)t.height,(unsigned long)t.pixelFormat,
+  n.surface?" surface":"",n.buffer?" on-buffer":"",objc_getAssociatedObject(n,"stageBuffer")?" staged":"",
+  objc_getAssociatedObject(n,"stageTarget")?"-target":""];
+}
+#define TW(fmt,...) do{if(traceWin())NBLOG(@"native-metal: tw " fmt,##__VA_ARGS__);}while(0)
+static NSString *traceWords(uint32_t stage,uint32_t index,NSUInteger count,bool asFloat) {
+ id<MTLBuffer> b=tBound[stage][index];
+ if(!b)return @"-";
+ const NSUInteger at=tBoundAt[stage][index];
+ if(at+count*4>b.length)return @"(short)";
+ NSMutableString *out=[NSMutableString string];const uint8_t *p=(const uint8_t *)b.contents+at;
+ for(NSUInteger k=0;k<count;k++){uint32_t w;memcpy(&w,p+k*4,4);float f;memcpy(&f,&w,4);
+  if(asFloat)[out appendFormat:@" %.4g",f];else [out appendFormat:@" %08x",w];}
+ return out;
+}
+// the vertices an indexed draw reads (up to 6), position as float2/float4 by the pipeline's stride
+static NSString *traceVertices(id<MTLBuffer> ib,NSUInteger ioff,MTLIndexType k,NSUInteger n,NSUInteger stride,NSUInteger first=0) {
+ id<MTLBuffer> vb=tBound[1][1];
+ if(!vb || !stride)return @"-";
+ NSMutableString *out=[NSMutableString string];
+ for(NSUInteger i=0;i<MIN(n,(NSUInteger)6);i++){
+  const uint8_t *ip=ib?(const uint8_t *)ib.contents+ioff:nullptr;
+  const uint32_t idx=!ip?(uint32_t)(first+i):k==MTLIndexTypeUInt16?((const uint16_t *)ip)[i]:((const uint32_t *)ip)[i];
+  const NSUInteger at=tBoundAt[1][1]+idx*stride;
+  if(at+stride>vb.length){[out appendString:@" (out)"];continue;}
+  const float *f=(const float *)((const uint8_t *)vb.contents+at);
+  if(stride==16)[out appendFormat:@" [%u: %.1f %.1f]",idx,f[0],f[1]];
+  else [out appendFormat:@" [%u: %.1f %.1f %.2f %.2f | t %.3f %.3f | %.3f %.3f]",idx,f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7]];
+ }
+ return out;
+}
 @interface NBRenderEncoder : NBEncoder
 @end
 @implementation NBRenderEncoder
@@ -1044,6 +1110,7 @@ static void waitForResource(id resource) {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  [self.commandBuffer usedPipeline:state];
  objc_setAssociatedObject(self,"pipeNames",objc_getAssociatedObject(state,"pipeNames"),OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(self,"vstride",objc_getAssociatedObject(state,"vstride"),OBJC_ASSOCIATION_RETAIN);
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
@@ -1056,12 +1123,21 @@ static void waitForResource(id resource) {
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:2];
 }
-- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:1];}
-- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:2];}
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:1];}
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:2];}
+static NSString *traceFloats(const void *p,NSUInteger n) {
+ NSMutableString *out=[NSMutableString string];const float *f=(const float *)p;
+ for(NSUInteger k=0;k<MIN(n/4,(NSUInteger)24);k++)[out appendFormat:@" %g",f[k]];
+ return out;
+}
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
+ TW(@"vbytes %lu len %lu:%@",(unsigned long)i,(unsigned long)n,traceFloats(p,n));[self bytes:p length:n index:i stage:1];
+}
+- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
+ TW(@"fbytes %lu len %lu:%@",(unsigned long)i,(unsigned long)n,traceFloats(p,n));[self bytes:p length:n index:i stage:2];
+}
+- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {TW(@"vtex %lu %@",(unsigned long)i,traceTex(t));[self texture:t index:i stage:1];}
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {TW(@"ftex %lu %@",(unsigned long)i,traceTex(t));[self texture:t index:i stage:2];}
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
- for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:2];
+ for(NSUInteger k=0;k<r.length;k++){TW(@"ftex %lu %@",(unsigned long)(r.location+k),traceTex(t[k]));[self texture:t[k] index:r.location+k stage:2];}
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:1];}
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
@@ -1070,10 +1146,12 @@ static void waitForResource(id resource) {
  [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
 }
 - (void)setViewport:(MTLViewport)v {
+ TW(@"viewport %g %g %g %g",v.originX,v.originY,v.width,v.height);
  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
  [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
 }
 - (void)setScissorRect:(MTLScissorRect)r {
+ TW(@"scissor %lu %lu %lu %lu",(unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height);
  const uint64_t values[4]={r.x,r.y,r.width,r.height};
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
 }
@@ -1116,9 +1194,27 @@ static void waitForResource(id resource) {
 // of a process (pipeline functions, primitive type and counts)
 static bool traceDraw(void) {static int on=-1;if(on<0)on=access("/var/local/mtl2-trace-draw",F_OK)==0;return on;}
 static std::atomic<uint32_t> gTracedDraws{0};
+// /var/local/mtl2-trace-new: the first draw of every pipeline (its functions), with the time, so the pipelines a UI element
+// brings can be told apart (2026-12-17, backboardd's keyboard plates drawn twice on relish-metal)
+static void traceNewPipeline(NSString *names,const char *how) {
+ static int on=-1;if(on<0)on=access("/var/local/mtl2-trace-new",F_OK)==0;
+ if(!on || !names)return;
+ static NSMutableSet *seen;static std::mutex lock;
+ std::lock_guard<std::mutex> g(lock);
+ if(!seen)seen=[NSMutableSet set];
+ if([seen containsObject:names])return;
+ [seen addObject:names];
+ NBLOG(@"native-metal: trace new pipeline at %.1f s: %@ (%s)",nowUs()/1e6,names,how);
+}
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  gDraws++;self.commandBuffer->encodedWork.draws++;
- if(traceDraw() && gTracedDraws++<3000)NBLOG(@"native-metal: trace draw %@: type %lu start %lu count %lu instances %lu base %lu",
+ traceNewPipeline(objc_getAssociatedObject(self,"pipeNames"),"draw");
+ if(traceWin()){
+  NSNumber *st=objc_getAssociatedObject(self,"vstride");
+  NBLOG(@"native-metal: tw verts%@ mvp%@ tm%@ cfg%@ uni%@",traceVertices(nil,0,MTLIndexTypeUInt16,n,st.unsignedIntegerValue,s),traceWords(1,2,16,true),
+   traceWords(1,3,8,true),traceWords(2,0,8,false),traceWords(2,1,12,true));
+ }
+ if((traceDraw() && gTracedDraws++<3000) || traceWin())NBLOG(@"native-metal: trace draw %@: type %lu start %lu count %lu instances %lu base %lu",
   objc_getAssociatedObject(self,"pipeNames"),(unsigned long)t,(unsigned long)s,(unsigned long)n,(unsigned long)i,(unsigned long)b);
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
@@ -1133,7 +1229,13 @@ static std::atomic<uint32_t> gTracedDraws{0};
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer.resourceOwners addObject:b];
  gDraws++;self.commandBuffer->encodedWork.draws++;
- if(traceDraw() && gTracedDraws++<3000)NBLOG(@"native-metal: trace indexed draw %@: type %lu count %lu index type %lu offset %lu instances %lu base vertex %ld base instance %lu",
+ traceNewPipeline(objc_getAssociatedObject(self,"pipeNames"),"indexed");
+ if(traceWin()){
+  NSNumber *st=objc_getAssociatedObject(self,"vstride");
+  NBLOG(@"native-metal: tw verts%@ mvp%@ tm%@ cfg%@ uni%@",traceVertices(b,o,k,n,st.unsignedIntegerValue),traceWords(1,2,16,true),
+   traceWords(1,3,8,true),traceWords(2,0,8,false),traceWords(2,1,12,true));
+ }
+ if((traceDraw() && gTracedDraws++<3000) || traceWin())NBLOG(@"native-metal: trace indexed draw %@: type %lu count %lu index type %lu offset %lu instances %lu base vertex %ld base instance %lu",
   objc_getAssociatedObject(self,"pipeNames"),(unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)i,(long)v,(unsigned long)bi);
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
@@ -1179,6 +1281,8 @@ static std::atomic<uint32_t> gTracedDraws{0};
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
+ TW(@"blit tex %@ (%lu,%lu) %lux%lu -> %@ (%lu,%lu)",traceTex(s),(unsigned long)so.x,(unsigned long)so.y,(unsigned long)z.width,(unsigned long)z.height,
+  traceTex(d),(unsigned long)dO.x,(unsigned long)dO.y);
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
  [self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a,size,[(NBTexture *)d handle],ds,dl,b) what:"copyFromTexture:toTexture:"];
@@ -1354,6 +1458,9 @@ static void scheduled(void *context);
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  NmbRenderPassDescriptor pass={};
+ for(int k=0;k<4;k++)if(d.colorAttachments[k].texture)TW(@"pass color %d %@ level %lu slice %lu load %lu store %lu",k,traceTex(d.colorAttachments[k].texture),
+  (unsigned long)d.colorAttachments[k].level,(unsigned long)d.colorAttachments[k].slice,(unsigned long)d.colorAttachments[k].loadAction,
+  (unsigned long)d.colorAttachments[k].storeAction);
  {
   id<MTLTexture> first=d.colorAttachments[0].texture;
   if(first) {
@@ -2275,6 +2382,7 @@ static dispatch_queue_t compileQueue(void) {
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
  objc_setAssociatedObject(state,"pipeTag",[NSString stringWithFormat:@"v%@/f%@",functionTag(d.vertexFunction),functionTag(d.fragmentFunction)],OBJC_ASSOCIATION_RETAIN);
  objc_setAssociatedObject(state,"pipeNames",[NSString stringWithFormat:@"%@/%@",d.vertexFunction.name,d.fragmentFunction.name],OBJC_ASSOCIATION_RETAIN);
+ if(d.vertexDescriptor)objc_setAssociatedObject(state,"vstride",@(d.vertexDescriptor.layouts[1].stride),OBJC_ASSOCIATION_RETAIN);
  {static int on=-1;if(on<0)on=access("/var/local/mtl2-trace-draw",F_OK)==0;static std::atomic<uint32_t> n{0};
   if(on && n++<40)for(id fn in @[d.vertexFunction?:(id)[NSNull null],d.fragmentFunction?:(id)[NSNull null]]){
    if(fn==[NSNull null])continue;

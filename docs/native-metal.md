@@ -232,6 +232,24 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   User: "much smoother, as if 60 fps"; the kernel's 5 s lines: 40-59 swaps/s while used. Left: the keyboard's keys show
   a second plate offset up and right (bridge: right); compile hitches on first use of an effect.
 
+- 2026-12-17, backboardd on relish-metal, the keyboard's keys drawn with a second plate ~50 px to the right (bridge right):
+  - the keyboard is two 1125x699 images CoreAnimation draws over the screen: the keys' plate mask (A8, a texture over a
+    buffer at offset 4146, rows 1152) and the letters with their shadows (RG8). Dumped (/var/local/mtl2-dump-wide: the
+    bytes behind wide textures over buffers, to /var/local/m2v-cache/dump-*.raw) they were right; the screenshot's rows
+    showed the plates shifted right with the previous row's end at the left edge.
+  - a6xx's texture base address is in 64-byte units: relish-metal made the texture at the offset rounded down. A texture
+    over a buffer at an offset that is not 64-byte aligned is now refused (rg_texture_over_buffer), so the frontend
+    stages it. test/a8test (A8_OFF=4146, A8_RG=1 for RG8): failed on relish-metal, passes on both now.
+  - on the way: a vertex attribute the shader reads but the descriptor leaves out (CoreAnimation's fixed_vert_lph_spc
+    with position and color only) now reads zeros as on Apple's GPUs (rg_velems_create, one element per shader input in
+    location order, missing ones from never-bound slot 31); before, the later attributes slid into the wrong inputs.
+    test/matest: drew nothing on relish-metal, right on both now.
+  - tests that agreed on both drivers: sotest (sample offsets), uotest (buffer offsets between draws), rgtest (partial
+    texture updates at origins).
+  - diagnostics: /var/local/mtl2-trace-win (while it exists, up to 60000 lines: passes, viewports, scissors, textures,
+    bytes, draws with their vertices, mvp, texture matrix), /var/local/mtl2-trace-new (first draw of each pipeline).
+  User: the keyboard is right, Control Center without artifacts.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
