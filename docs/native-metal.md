@@ -264,6 +264,12 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   "surface texture refused: plane 0 of 0"; SpringBoard's 788x1706 RGBA16F ('RGhA') surface, rows 6304 bytes, refused;
   SpringBoard asks for a heap (nmb_heap_new missing).
 
+- 2026-12-17, ASTC: relish-metal takes every LDR block size, 4x4 to 12x12, sRGB too (mtl_format, the profile's
+  format list; freedreno's fd6 table has them all). test/astctest (void-extent blocks of four colors per format, read
+  and sampled): the same on both drivers. The astronomy wallpaper's Earth draws, no artifacts (user); its texture
+  refusals are gone. Left: AegirPoster's "this binding shape needs a render pipeline variant", PosterBoard's
+  "surface texture refused: plane 0 of 0".
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
