@@ -200,6 +200,19 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   pixel formats 43 (BGR5A1Unorm) and 204 (ASTC), generateMipmaps (stub); screenshots come out black; user: Control
   Center shows artifacts while opening, the keyboard glitched.
 
+- 2026-12-17: relish-metal gained 1D textures (RG_TEX_1D, PIPE_TEXTURE_1D), pixel formats 40 (B5G6R5Unorm), 43
+  (BGR5A1Unorm, A1R5G5B5 as metal2vulkan maps it) and ASTC 4x4 (186, 204; profile: sampled/filtered/transfer), uploads
+  and readbacks measured in the format's blocks, and generateMipmapsForTexture (BlitCmd::GenerateMipmaps, gallium
+  util_gen_mipmap). userland/metal2/test/textest (1D texel, mip level 3 after generateMipmaps, a BGR5A1 texel): the
+  bridge's values on relish-metal. Every other test still PASS.
+  backboardd on relish-metal again: slower still (user: very slow), and SpringBoard crashed (SIGSEGV in malloc'd
+  memory, then Safe Mode). One refusal: backboardd's 1125x2436 BGRA surface with rows 4512 bytes apart (1128 texels,
+  not the 64-byte rows freedreno lays linear textures out with) as a texture over its buffer, a render target, which
+  the frontend's staging (shader-read textures only) does not cover. backboardd back on the bridge
+  (relish-metal-clients: minecraftpe, WebKit's two, Maps). Before trying it again: render targets over buffers whose
+  rows freedreno refuses (render into a texture of ours, copy back), the CPU cost per frame (pipeline variants made
+  while drawing), and why SpringBoard died.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
