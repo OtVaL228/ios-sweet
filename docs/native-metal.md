@@ -292,6 +292,11 @@ Today every Metal call goes UniXNU's ObjC frontend (userland/metal2/NativeBridge
   metal2vulkan widened Metal's half math to 32 bits; with it (ir3 runs 16-bit ALU, Turnip's shaderFloat16): ~40 per
   2 s, 110 ms, "smoother" (user). Tests unchanged.
 
+- 2026-12-17, 16-bit uniform and push-constant loads (UniformAndStorageBuffer16BitAccess, StoragePushConstant16) tried
+  on top of ShaderFloat16: test/h16test agreed with the bridge, the system ran, but AegirPoster stayed at 110-135 ms a
+  frame and the user saw no difference: reverted (the float16-only build is installed). The rest of the gap to the
+  bridge (~78 ms) is elsewhere.
+
 ## Licences
 
 relish-gpu: MIT (our new code), Mesa parts MIT. metal2vulkan (AIR reader, translator) is GPL-2.0-or-later OR
